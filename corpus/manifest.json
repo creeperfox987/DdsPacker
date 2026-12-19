@@ -1,0 +1,100 @@
+{
+  "created": "2026-12-17",
+  "size": 512,
+  "hex": "DdsPacker v5 fixed evaluation corpus",
+  "entries": [
+    {
+      "class": "cutout_or_gradient_portrait",
+      "primary": true,
+      "file": "cutout_alpha_512.png",
+      "width": 512,
+      "height": 512,
+      "source": "../../../../../AI绘图/参考图/seedream_20261207-085810_1.webp",
+      "sourceSha256": "91618efc698d1371d7274c450e20d7d66095f4b01fe0176389414317d866c154",
+      "sourceSize": [
+        1152,
+        2048
+      ],
+      "sourceMode": "RGBA",
+      "crop": {
+        "rule": "alpha-variance-max 4px grid, size 512",
+        "cropX": 532,
+        "cropY": 112,
+        "alphaVariance": 16185.451065
+      },
+      "outputSha256": "0864a4d00ee9e27ee94e7a28f57dbc945d4e142d55be9835b0b402e5e733e508"
+    },
+    {
+      "class": "opaque_texture",
+      "primary": true,
+      "file": "opaque_texture_512.png",
+      "width": 512,
+      "height": 512,
+      "source": "../../../../../AI绘图/参考图/file_00000000f81c8209b14c28847a38057f.png",
+      "sourceSha256": "1166e42ca298ec7d03e3ebc4af4083576422953f56aa68fafb8f47ecbc91a9c0",
+      "sourceSize": [
+        1254,
+        1254
+      ],
+      "sourceMode": "RGB",
+      "crop": {
+        "rule": "top-left (0,0) 512x512"
+      },
+      "outputSha256": "bd6dbc487cb23e4fcda9a678fc9762b2d393f156b708d552d06c1efe5d6e2f0f"
+    },
+    {
+      "class": "normal_map",
+      "primary": true,
+      "file": "normal_512.png",
+      "width": 512,
+      "height": 512,
+      "source": "synthetic",
+      "seed": 20261217,
+      "rule": "sum of 8 sinusoids (freq k*0.017, k*0.011, amp 1/k) + N(0,0.12) noise -> Sobel normal, RGB in [0,1], A=255",
+      "outputSha256": "a7e8f7fd8262710560438ee9984a8749a63a692a1e64b57d4e597b3b8d5581a7"
+    },
+    {
+      "class": "ui",
+      "primary": false,
+      "file": "ui_512.png",
+      "width": 512,
+      "height": 512,
+      "source": "synthetic",
+      "seed": 20261218,
+      "rule": "rounded panels, text-like lines, buttons; transparent canvas, semi-transparent panels",
+      "outputSha256": "83d3a80f895a57fddd9c6bdd0384b025ce94185d0125eefc20d12c082740aa47"
+    },
+    {
+      "class": "noise",
+      "primary": false,
+      "file": "noise_512.png",
+      "width": 512,
+      "height": 512,
+      "source": "synthetic",
+      "seed": 20261219,
+      "rule": "numpy default_rng integers(0,256,(512,512,4)) RGBA",
+      "outputSha256": "5dbcd64675a64104883a0a8e3c6bd98d7b89301520cc4be7cf4428dede75c588"
+    },
+    {
+      "class": "large_2160x3840",
+      "primary": false,
+      "file": "big_alpha_512.png",
+      "width": 512,
+      "height": 512,
+      "source": "../../../../../AI绘图/参考图/img_e6790a4dea880e2d8a327e1ca56e90cf-1.webp",
+      "sourceSha256": "75b7379808294b63333b458480e6a41d797c2bd16337f14e9f53a519d26c69f2",
+      "sourceSize": [
+        2160,
+        3840
+      ],
+      "sourceMode": "RGBA",
+      "crop": {
+        "rule": "alpha-variance-max 4px grid, size 512",
+        "cropX": 1136,
+        "cropY": 232,
+        "alphaVariance": 15954.374757
+      },
+      "outputSha256": "a754113430f2c1c72e1a3b1ca581be80c41a58a615378e14c679490e86a2e43c"
+    }
+  ]
+}

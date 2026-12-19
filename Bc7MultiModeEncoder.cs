@@ -1,0 +1,1161 @@
+using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Threading;
+
+namespace DdsPacker;
+
+/// <summary>
+/// 第三代 BC7 编码器（v3）：模式 6（沿用 v2 全套逻辑）+ 残差门槛触发的模式 4 候选。
+///
+/// 设计约束（继承 v1/v3 迭代惯例）：
+///   · 本文件完全自包含，v2（Bc7FastEncoder）与 v1（Bc7BoxEncoder）原样冻结做基线，
+///     三代可互相替换做 A/B；
+///   · 模式 4 仅在模式 6 量化残差超过门槛的块上尝试；候选先用估算误差挑选，最终是否采纳
+///     则按“写出的 16 字节 + 解码器口径（整数插值）复算出的 SSE”严格比较，且官方规范口径
+///     （37/46，2026-12-17 勘误：即 BCnEncoder 所用表）与旧错误表口径（36/45）必须同时更小，
+///     因此逐块不劣于 v2；
+///   · 不再按“alpha 恒定”跳过模式 4：rotation 可以把一个颜色通道放进 alpha 槽，
+///     拿到独立的索引流（不透明但通道去相关的块上收益很大）；
+///   · 输出仍是合法 BC7（DDS 头不变，游戏侧 TextureFormat.BC7 无需任何改动）。
+///
+/// 模式 4 位布局（128 bit，LSB-first 写出；已用黄金向量 + BCnEncoder 往返实证）：
+///   5 bit mode(0x10) + 2 bit rotation + 1 bit indexSelector
+///   + 端点“按通道成对”：R0 R1 G0 G1 B0 B1 A0 A1（RGB 各 5 bit、A 各 6 bit，无 p-bit）
+///   + 索引两条物理流（顺序与 selector 语义见 WriteIdxStream 调用处）。
+///
+/// ⚠ 历史教训：端点“不是”模式 6 那种 RGBA 交错（R0 G0 B0 A0 R1 G1 B1 A1），
+///   也不是 RGBRGB+AA 分组。上一代模式 4 尝试失败，真正的根因就是端点字段顺序
+///   （报告里记成 rotation 语义不一致），黄金向量解码出的 (0,0,247,255) 一锤定音。
+///
+/// rotation 语义（上一代尝试失败的位置，这里显式建表）：
+///   解码时「颜色端点插值结果」输出到非旋转通道，「alpha 端点插值结果」输出到旋转通道。
+///   因此编码器拟合时，颜色端点第 k 个分量对应的“源通道”由 ColorSlotMap 给出：
+///   rotation=1（alpha↔R）时 color.R 拟合的是源 A 通道，color.G/B 拟合源 G/B；
+///   alpha 槽（A0/A1）拟合源 R 通道。
+///
+/// indexSelector 语义：0 = 颜色用 2bit 索引（4 级权重）、alpha 槽用 3bit（8 级）；
+///                     1 = 颜色用 3bit、alpha 槽用 2bit。
+/// </summary>
+internal static class Bc7MultiModeEncoder
+{
+    // ---------------- 模式 6（与 v2 逐行一致） ----------------
+
+    private static readonly int[] W16 = { 0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64 };
+
+    private const int RemainingIterations = 2;
+    private const double EarlyStopRatio = 0.005;
+    private const double FlatBlockMse = 1.0;
+    private const int PowerIterations = 12;
+
+    // ---------------- 模式 4 ----------------
+
+    /// <summary>2bit 索引的 4 级权重（对 W4[i] 与 W4[3-i] 关于 64 对称，锚点翻转等价）。</summary>
+    private static readonly int[] W4 = { 0, 21, 43, 64 };
+
+    /// <summary>
+    /// 3bit 索引的 8 级权重——旧 D3D11 文档流传的错误表（36/45 系向下取整，18+45=63、27+36=63，
+    /// 不对称）。2026-12-17 勘误：官方 BC7 规范（Microsoft BC7 文档 / Khronos DataFormat Spec）
+    /// 实为 {0,9,18,27,37,46,55,64}，即下方 W8Bcn。本表保留仅为不动 v3/v4 的拟合行为与输出；
+    /// V5 起拟合应改用官方表。最终采纳按写出块的精确解码 SSE（双口径）裁决，
+    /// 因此不影响“不劣于模式 6”的保证。
+    /// </summary>
+    private static readonly int[] W8 = { 0, 9, 18, 27, 36, 45, 55, 64 };
+
+    /// <summary>
+    /// BCnEncoder 解码器实际使用的 3bit 权重 = BC7 官方规范表（0,9,18,27,37,46,55,64；对 64
+    /// 对称，锚点翻转 i→7-i 严格等价重建）。2026-12-17 勘误：此前注释称“与 BC7 规范不同，
+    /// 规范是 36/45”有误——36/45 是旧文档错误流传版本（W8）。
+    /// 项目自带的 verify / bench / selftest 都用 BCnEncoder 解码，最终采纳模式 4 时
+    /// 额外要求 W8 旧表口径下也不劣于模式 6，兼容两种流传口径。仅用于裁决，不参与拟合。
+    /// </summary>
+    private static readonly int[] W8Bcn = { 0, 9, 18, 27, 37, 46, 55, 64 };
+
+    /// <summary>
+    /// 模式 6 量化残差超过它才尝试模式 4（16px × 4 通道的平方误差总和）。
+    /// 96 ≈ 单像素单通道 RMS 1.5 个色阶；按 oracle 归因，值得动用模式 4 的边缘/渐变块
+    /// 都远高于此，而平坦/低误差块（绝大多数）完全不受影响。
+    /// </summary>
+    private const int Mode4TryThreshold = 96;
+
+    /// <summary>
+    /// 诊断统计（bench --stats 用）。只统计 V3 的 EncodeBlock 阶段，不影响输出。
+    /// 按块行本地累加、行末一次性合并，避免并行下每块 Interlocked 争用扭曲测量。
+    /// 阶段耗时用 Stopwatch.GetTimestamp 计时，未开启 TrackStats 时零开销。
+    /// </summary>
+    internal static bool TrackStats;
+
+    private static long _statBlocks, _statGateHits, _statMode4Configs, _statMode4Adopted;
+    private static long _statMode6Ticks, _statMode4Ticks, _statCompareTicks;
+    private static long _statCacheHits;
+
+    private struct BlockStats
+    {
+        public long Blocks, GateHits, Mode4Configs, Mode4Adopted;
+        public long Mode6Ticks, Mode4Ticks, CompareTicks;
+        public long CacheHits;
+    }
+
+    internal static void ResetStats()
+    {
+        Interlocked.Exchange(ref _statBlocks, 0);
+        Interlocked.Exchange(ref _statGateHits, 0);
+        Interlocked.Exchange(ref _statMode4Configs, 0);
+        Interlocked.Exchange(ref _statMode4Adopted, 0);
+        Interlocked.Exchange(ref _statMode6Ticks, 0);
+        Interlocked.Exchange(ref _statMode4Ticks, 0);
+        Interlocked.Exchange(ref _statCompareTicks, 0);
+        Interlocked.Exchange(ref _statCacheHits, 0);
+    }
+
+    internal static string FormatStats(double totalSeconds)
+    {
+        long blocks = Interlocked.Read(ref _statBlocks);
+        long gate = Interlocked.Read(ref _statGateHits);
+        long cfg = Interlocked.Read(ref _statMode4Configs);
+        long adopted = Interlocked.Read(ref _statMode4Adopted);
+        long t6 = Interlocked.Read(ref _statMode6Ticks);
+        long t4 = Interlocked.Read(ref _statMode4Ticks);
+        long tc = Interlocked.Read(ref _statCompareTicks);
+        long hits = Interlocked.Read(ref _statCacheHits);
+
+        double totalMs = totalSeconds * 1000.0;
+        double freq = Stopwatch.Frequency;
+        double ms6 = t6 * 1000.0 / freq;
+        double ms4 = t4 * 1000.0 / freq;
+        double msc = tc * 1000.0 / freq;
+        double cpuMs = ms6 + ms4 + msc;
+        double Pct(double v) => cpuMs > 0 ? 100.0 * v / cpuMs : 0;
+
+        return $"块数 {blocks}，门槛命中 {gate}（{(blocks > 0 ? 100.0 * gate / blocks : 0):F1}%），" +
+               $"模式 4 配置尝试 {cfg}，采纳 {adopted}（{(blocks > 0 ? 100.0 * adopted / blocks : 0):F2}%），" +
+               $"缓存命中 {hits}（{(blocks > 0 ? 100.0 * hits / blocks : 0):F1}%）\n" +
+               $"CPU 时间分布（仅未命中块；并行下各项之和大于墙钟）：模式 6 {ms6:F1}ms（{Pct(ms6):F0}%），" +
+               $"模式 4 拟合 {ms4:F1}ms（{Pct(ms4):F0}%），双口径精确比较 {msc:F1}ms（{Pct(msc):F0}%）\n" +
+               $"墙钟 {totalMs:F1}ms，并行度 {(totalMs > 0 ? cpuMs / totalMs : 0):F1}x";
+    }
+
+    // ---------------- 块级内容缓存 ----------------
+
+    /// <summary>
+    /// 块级内容缓存：BC7 编码是 4×4 块内容的纯函数（输入 64 字节像素 → 输出 16 字节块，
+    /// 与图内位置、其他块无关），完全相同的块直接复用编码结果——画质零损失，纯无损提速。
+    /// 立绘 / 图集的透明边、平涂区、重复细节命中率高；跨 mip 级与跨页面共享。
+    /// 上限防内存膨胀（超过后不再新增，已缓存的仍命中）。
+    /// </summary>
+    private const int MaxBlockCacheEntries = 262144;
+    internal static bool BlockCacheEnabled = true;
+
+    private static readonly ConcurrentDictionary<BlockKey, byte[]> _blockCache = new();
+    private static int _blockCacheCount;
+
+    internal static void ClearBlockCache()
+    {
+        _blockCache.Clear();
+        Interlocked.Exchange(ref _blockCacheCount, 0);
+    }
+
+    internal static long BlockCacheCount => Volatile.Read(ref _blockCacheCount);
+
+    private readonly struct BlockKey : IEquatable<BlockKey>
+    {
+        private readonly ulong _a, _b, _c, _d, _e, _f, _g, _h;
+
+        private BlockKey(ulong a, ulong b, ulong c, ulong d, ulong e, ulong f, ulong g, ulong h)
+        {
+            _a = a; _b = b; _c = c; _d = d; _e = e; _f = f; _g = g; _h = h;
+        }
+
+        public static BlockKey From(byte[] px) => new BlockKey(
+            BitConverter.ToUInt64(px, 0), BitConverter.ToUInt64(px, 8),
+            BitConverter.ToUInt64(px, 16), BitConverter.ToUInt64(px, 24),
+            BitConverter.ToUInt64(px, 32), BitConverter.ToUInt64(px, 40),
+            BitConverter.ToUInt64(px, 48), BitConverter.ToUInt64(px, 56));
+
+        public bool Equals(BlockKey o) =>
+            _a == o._a && _b == o._b && _c == o._c && _d == o._d &&
+            _e == o._e && _f == o._f && _g == o._g && _h == o._h;
+
+        public override bool Equals(object obj) => obj is BlockKey k && Equals(k);
+
+        public override int GetHashCode()
+        {
+            ulong h = _a * 0x9E3779B97F4A7C15UL;
+            h ^= _b; h *= 0x9E3779B97F4A7C15UL;
+            h ^= _c; h *= 0x9E3779B97F4A7C15UL;
+            h ^= _d; h *= 0x9E3779B97F4A7C15UL;
+            h ^= _e; h *= 0x9E3779B97F4A7C15UL;
+            h ^= _f; h *= 0x9E3779B97F4A7C15UL;
+            h ^= _g; h *= 0x9E3779B97F4A7C15UL;
+            h ^= _h;
+            h ^= h >> 33; h *= 0xFF51AFD7ED558CCDUL; h ^= h >> 33;
+            return (int)h;
+        }
+    }
+
+    /// <summary>颜色端点第 k 个分量（0=R,1=G,2=B）应拟合的源通道。见类注释的 rotation 语义。</summary>
+    private static readonly int[][] ColorSlotMap =
+    {
+        new[] { 0, 1, 2 },   // rotation 0：颜色槽拟合 R,G,B
+        new[] { 3, 1, 2 },   // rotation 1（alpha↔R）：color.R 拟合源 A
+        new[] { 0, 3, 2 },   // rotation 2（alpha↔G）：color.G 拟合源 A
+        new[] { 0, 1, 3 },   // rotation 3（alpha↔B）：color.B 拟合源 A
+    };
+
+    private static int AlphaSlotSrc(int rotation) => rotation == 0 ? 3 : rotation - 1;
+
+    // 语义已由黄金向量实证固化（selftest 场景 H）：
+    //   · selector=0 → 颜色槽用 2bit 流（先写）、alpha 槽用 3bit 流；selector=1 → 互换角色，物理流顺序不变
+    //   · rotation：alpha 槽驱动输出通道 0=A,1=R,2=G,3=B（RGB|A / AGB|R / RAB|G / RGA|B）
+
+    public static byte[] Encode(byte[] rgba, int width, int height)
+    {
+        int blocksX = Math.Max(1, (width + 3) / 4);
+        int blocksY = Math.Max(1, (height + 3) / 4);
+        var output = new byte[blocksX * blocksY * 16];
+
+        void EncodeRow(int by)
+        {
+            var pixels = new byte[16 * 4];
+            var scratch = new BlockScratch();
+            BlockStats st = default;
+
+            for (int bx = 0; bx < blocksX; bx++)
+            {
+                for (int y = 0; y < 4; y++)
+                {
+                    int sy = Math.Min(by * 4 + y, height - 1);
+                    for (int x = 0; x < 4; x++)
+                    {
+                        int sx = Math.Min(bx * 4 + x, width - 1);
+                        int si = (sy * width + sx) * 4;
+                        int di = (y * 4 + x) * 4;
+                        pixels[di] = rgba[si];
+                        pixels[di + 1] = rgba[si + 1];
+                        pixels[di + 2] = rgba[si + 2];
+                        pixels[di + 3] = rgba[si + 3];
+                    }
+                }
+
+                int dstOffset = (by * blocksX + bx) * 16;
+                if (TrackStats) st.Blocks++;
+
+                bool cached = false;
+                BlockKey key = default;
+                byte[] hit = null;
+                if (BlockCacheEnabled)
+                {
+                    key = BlockKey.From(pixels);
+                    cached = _blockCache.TryGetValue(key, out hit);
+                }
+
+                if (cached)
+                {
+                    if (TrackStats) st.CacheHits++;
+                    Buffer.BlockCopy(hit, 0, output, dstOffset, 16);
+                    continue;
+                }
+
+                EncodeBlock(pixels, output, dstOffset, scratch, ref st);
+
+                if (BlockCacheEnabled)
+                {
+                    var block = new byte[16];
+                    Buffer.BlockCopy(output, dstOffset, block, 0, 16);
+                    if (Volatile.Read(ref _blockCacheCount) < MaxBlockCacheEntries && _blockCache.TryAdd(key, block))
+                        Interlocked.Increment(ref _blockCacheCount);
+                }
+            }
+
+            if (TrackStats)
+            {
+                Interlocked.Add(ref _statBlocks, st.Blocks);
+                Interlocked.Add(ref _statGateHits, st.GateHits);
+                Interlocked.Add(ref _statMode4Configs, st.Mode4Configs);
+                Interlocked.Add(ref _statMode4Adopted, st.Mode4Adopted);
+                Interlocked.Add(ref _statMode6Ticks, st.Mode6Ticks);
+                Interlocked.Add(ref _statMode4Ticks, st.Mode4Ticks);
+                Interlocked.Add(ref _statCompareTicks, st.CompareTicks);
+                Interlocked.Add(ref _statCacheHits, st.CacheHits);
+            }
+        }
+
+        // 块与块完全独立 → 按块行并行，输出偏移互不相交，结果与串行逐块一致（确定性保留）。
+        // 小图不值得并行调度开销（<256 块走串行）。
+        if (blocksX * blocksY >= 256)
+            System.Threading.Tasks.Parallel.For(0, blocksY, EncodeRow);
+        else
+            for (int by = 0; by < blocksY; by++) EncodeRow(by);
+
+        return output;
+    }
+
+    private sealed class BlockScratch
+    {
+        // 模式 6 用（与 v2 相同）
+        public readonly double[] E0 = new double[4];
+        public readonly double[] E1 = new double[4];
+        public readonly double[] BestE0 = new double[4];
+        public readonly double[] BestE1 = new double[4];
+        public readonly double[] Mean = new double[4];
+        public readonly double[] Axis = new double[4];
+        public readonly double[] Mat = new double[16];
+        public readonly double[] Cand = new double[16 * 4];
+        public readonly double[] T = new double[16];
+        public readonly double[] F0 = new double[4];
+        public readonly double[] F1 = new double[4];
+        public readonly int[] Idx = new int[16];
+        public readonly int[] OutIdx = new int[16];
+        public readonly int[] Q0 = new int[4];
+        public readonly int[] Q1 = new int[4];
+        public readonly int[] A0 = new int[4];
+        public readonly int[] A1 = new int[4];
+        public readonly double[] PA0 = new double[4];
+        public readonly double[] PA1 = new double[4];
+        public readonly double[] PB0 = new double[4];
+        public readonly double[] PB1 = new double[4];
+        public readonly byte[] Block6 = new byte[16];
+        public readonly byte[] Block4Best = new byte[16];
+
+        // 模式 4 用
+        public readonly double[] CE0 = new double[3];
+        public readonly double[] CE1 = new double[3];
+        public readonly double[] CBest0 = new double[3];
+        public readonly double[] CBest1 = new double[3];
+        public readonly double[] ACand = new double[8];
+        public readonly int[] CIdx = new int[16];
+        public readonly int[] AIdx = new int[16];
+        public readonly int[] CIdxQ = new int[16];
+        public readonly int[] AIdxQ = new int[16];
+        public readonly double[] CT = new double[16];
+        public readonly byte[] Block4 = new byte[16];
+        public readonly double[] Var = new double[4];
+    }
+
+    private static void EncodeBlock(byte[] px, byte[] dst, int dstOffset, BlockScratch s, ref BlockStats st)
+    {
+        long tStart = TrackStats ? Stopwatch.GetTimestamp() : 0;
+
+        // ============ 模式 6（v2 流程原样） ============
+        InitFromBoundingBox(px, s.E0, s.E1);
+        double probeBox = Probe(px, s, s.E0, s.E1);
+        for (int c = 0; c < 4; c++) { s.PA0[c] = s.E0[c]; s.PA1[c] = s.E1[c]; }
+
+        double startErr;
+        if (probeBox <= FlatBlockMse * 64.0)
+        {
+            startErr = probeBox;
+        }
+        else
+        {
+            InitFromAxis(px, s, s.E0, s.E1);
+            double probeAxis = Probe(px, s, s.E0, s.E1);
+            for (int c = 0; c < 4; c++) { s.PB0[c] = s.E0[c]; s.PB1[c] = s.E1[c]; }
+
+            if (probeAxis < probeBox)
+            {
+                for (int c = 0; c < 4; c++) { s.E0[c] = s.PB0[c]; s.E1[c] = s.PB1[c]; }
+                startErr = probeAxis;
+            }
+            else
+            {
+                for (int c = 0; c < 4; c++) { s.E0[c] = s.PA0[c]; s.E1[c] = s.PA1[c]; }
+                startErr = probeBox;
+            }
+        }
+
+        double err6 = FinalizeMode6(px, s, s.E0, s.E1, startErr, s.A0, s.A1, s.OutIdx);
+
+        Span<int> q0 = s.A0, q1 = s.A1, idx = s.OutIdx;
+        if (idx[0] > 7)
+        {
+            for (int c = 0; c < 4; c++) (q0[c], q1[c]) = (q1[c], q0[c]);
+            for (int i = 0; i < 16; i++) idx[i] = 15 - idx[i];
+        }
+
+        Array.Clear(s.Block6, 0, 16);
+        int bit = 0;
+        WriteBits(s.Block6, 0, ref bit, 0x40, 7);
+        for (int c = 0; c < 4; c++)
+        {
+            WriteBits(s.Block6, 0, ref bit, (uint)(q0[c] >> 1), 7);
+            WriteBits(s.Block6, 0, ref bit, (uint)(q1[c] >> 1), 7);
+        }
+        WriteBits(s.Block6, 0, ref bit, (uint)(q0[0] & 1), 1);
+        WriteBits(s.Block6, 0, ref bit, (uint)(q1[0] & 1), 1);
+        WriteBits(s.Block6, 0, ref bit, (uint)(idx[0] & 7), 3);
+        for (int i = 1; i < 16; i++) WriteBits(s.Block6, 0, ref bit, (uint)idx[i], 4);
+
+        long tAfter6 = 0;
+        if (TrackStats)
+        {
+            tAfter6 = Stopwatch.GetTimestamp();
+            st.Mode6Ticks += tAfter6 - tStart;
+        }
+
+        // ============ 模式 4（残差门槛触发） ============
+        if (err6 > Mode4TryThreshold)
+        {
+            if (TrackStats) st.GateHits++;
+            // 不能因为 alpha 恒定就跳过模式 4：rotation 可以把一个颜色通道放进 alpha 槽，
+            // 从而给它独立的一套索引。实测“不透明、R/G 各自独立变化”的块上模式 4
+            // 明显优于模式 6，所以旧版“alpha 恒定即跳过”的门已移除。
+            //
+            // 配置从 4 砍到 2——rotation 取「方差最大通道 + alpha」去重，
+            // selector 由方差直接决定（方差更高的槽拿 3bit 细 schedule），不逐个试。
+            int rot1 = PickRotation(px, s.Var);
+            int rot2 = 0;
+            int sel = PickSelector(s.Var, rot1);
+
+            double best4 = double.MaxValue;
+            for (int r = rot1; ; r = rot2)
+            {
+                if (TrackStats) st.Mode4Configs++;
+                double err4 = EncodeMode4(px, s, r, sel, s.Block4);
+                if (err4 < best4)
+                {
+                    best4 = err4;
+                    Buffer.BlockCopy(s.Block4, 0, s.Block4Best, 0, 16);
+                }
+                if (r == rot2) break;
+            }
+
+            long tAfter4 = 0;
+            if (TrackStats)
+            {
+                tAfter4 = Stopwatch.GetTimestamp();
+                st.Mode4Ticks += tAfter4 - tAfter6;
+            }
+
+            // 估算误差（浮点插值、量化后、anchor 翻转前）只用来挑候选。
+            // 是否采纳模式 4，必须对最终写出的 16 字节按解码器口径（整数插值）复算 SSE：
+            // 这样即使整数舍入或权重表差异让估算翻转，也绝不会选到比模式 6 更差的块。
+            // 两种口径都要严格更小：
+            //   · BC7 官方规范口径（GPU 的实际解码，3bit 权重 37/46）；
+            //   · 旧文档错误流传表口径（36/45），兼容历史验证工具。
+            //   2026-12-17 勘误：此前注释把两表身份写反了（误称 36/45 为规范）。
+            double exact4 = MeasureDecodedError(px, s.Block4Best);
+            double exact4Bcn = MeasureDecodedError(px, s.Block4Best, W8Bcn);
+            double exact6 = MeasureDecodedError(px, s.Block6);
+
+            if (TrackStats)
+            {
+                long tAfterCmp = Stopwatch.GetTimestamp();
+                st.CompareTicks += tAfterCmp - tAfter4;
+            }
+
+            if (exact4 < exact6 && exact4Bcn < exact6)
+            {
+                if (TrackStats) st.Mode4Adopted++;
+                Buffer.BlockCopy(s.Block4Best, 0, dst, dstOffset, 16);
+                return;
+            }
+        }
+
+        Buffer.BlockCopy(s.Block6, 0, dst, dstOffset, 16);
+    }
+
+    private static int PickRotation(byte[] px, double[] var)
+    {
+        for (int c = 0; c < 4; c++)
+        {
+            double sum = 0, sum2 = 0;
+            for (int i = 0; i < 16; i++)
+            {
+                double v = px[i * 4 + c];
+                sum += v; sum2 += v * v;
+            }
+            double mean = sum / 16.0;
+            var[c] = sum2 / 16.0 - mean * mean;
+        }
+
+        int best = 0;
+        for (int c = 1; c < 4; c++) if (var[c] > var[best]) best = c;
+        return best == 3 ? 0 : best + 1; // 通道号 → rotation 值
+    }
+
+    /// <summary>
+    /// selector 由方差直接决定，不再逐个试：方差更高的槽拿 3bit 细 schedule。
+    /// 颜色槽（3 个通道）方差合计 ≥ alpha 槽方差 → 颜色用 3bit（selector=1）。
+    /// </summary>
+    private static int PickSelector(double[] var, int rotation)
+    {
+        int[] cSrc = ColorSlotMap[rotation];
+        double colorVar = var[cSrc[0]] + var[cSrc[1]] + var[cSrc[2]];
+        double alphaVar = var[AlphaSlotSrc(rotation)];
+        return colorVar >= alphaVar ? 1 : 0;
+    }
+
+    /// <summary>
+    /// 编码一个纯模式 4 块（指定 rotation / indexSelector），返回量化后的真实块误差。
+    /// 颜色槽（3 通道共享一条 3D 线 + 一套索引）与 alpha 槽（1 通道一条线 + 一套索引）
+    /// 各自独立做「算索引 ↔ 最小二乘」两轮，最后量化到 5bit/6bit 并按解码器端展开值重算索引。
+    /// </summary>
+    private static double EncodeMode4(byte[] px, BlockScratch s, int rotation, int indexSelector, byte[] dst16)
+    {
+        int aSrc = AlphaSlotSrc(rotation);
+        int[] cSrc = ColorSlotMap[rotation];
+
+        // 角色分配（语义已实证）：selector=0 → 颜色槽用 2bit 流、alpha 槽用 3bit 流；selector=1 互换
+        bool colorIn2Bit = indexSelector == 0;
+        int[] colorW = colorIn2Bit ? W4 : W8;
+        int colorBits = colorIn2Bit ? 2 : 3;
+        int[] alphaW = colorIn2Bit ? W8 : W4;
+        int alphaBits = colorIn2Bit ? 3 : 2;
+
+        // ---- 初始端点：包围盒 ----
+        for (int k = 0; k < 3; k++)
+        {
+            int ch = cSrc[k];
+            int min = 255, max = 0;
+            for (int i = 0; i < 16; i++)
+            {
+                int v = px[i * 4 + ch];
+                if (v < min) min = v;
+                if (v > max) max = v;
+            }
+            s.CE0[k] = min; s.CE1[k] = max;
+        }
+        int aMin = 255, aMax = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            int v = px[i * 4 + aSrc];
+            if (v < aMin) aMin = v;
+            if (v > aMax) aMax = v;
+        }
+        double ae0 = aMin, ae1 = aMax;
+
+        double cBestErr = double.MaxValue;
+        for (int k = 0; k < 3; k++) { s.CBest0[k] = s.CE0[k]; s.CBest1[k] = s.CE1[k]; }
+        double aBest0 = ae0, aBest1 = ae1;
+
+        // ---- 两轮「算索引 ↔ 重拟合」（保留最优） ----
+        for (int it = 0; it < 2; it++)
+        {
+            double cErr = ComputeColorIndices(px, s, cSrc, s.CE0, s.CE1, colorW, s.CIdx);
+            double aErr = ComputeAlphaIndices(px, s, aSrc, ae0, ae1, alphaW, s.AIdx);
+            double total = cErr + aErr;
+            if (total < cBestErr)
+            {
+                cBestErr = total;
+                for (int k = 0; k < 3; k++) { s.CBest0[k] = s.CE0[k]; s.CBest1[k] = s.CE1[k]; }
+                aBest0 = ae0; aBest1 = ae1;
+            }
+
+            bool cChanged = RefitColor(px, s, cSrc, s.CIdx, colorW, s.CE0, s.CE1);
+            bool aChanged = RefitAlpha(px, s, aSrc, s.AIdx, alphaW, ref ae0, ref ae1);
+            if (!cChanged && !aChanged) break;
+        }
+
+        // ---- 量化：RGB 5bit、A 6bit（模式 4 无 p-bit） ----
+        Span<int> q = stackalloc int[8]; // R0,G0,B0,R1,G1,B1
+        for (int k = 0; k < 3; k++)
+        {
+            q[k] = QuantizeN(s.CBest0[k], 5);
+            q[3 + k] = QuantizeN(s.CBest1[k], 5);
+        }
+        int qa0 = QuantizeN(aBest0, 6);
+        int qa1 = QuantizeN(aBest1, 6);
+
+        // 用解码器端的展开值重算两套索引 → 真实误差
+        double r0 = Expand(q[0], 5), g0 = Expand(q[1], 5), b0 = Expand(q[2], 5);
+        double r1 = Expand(q[3], 5), g1 = Expand(q[4], 5), b1 = Expand(q[5], 5);
+        double ea0 = Expand(qa0, 6), ea1 = Expand(qa1, 6);
+
+        double err = ComputeColorIndicesExpanded(px, s, cSrc, r0, g0, b0, r1, g1, b1, colorW, s.CIdxQ);
+        err += ComputeAlphaIndicesExpanded(px, s, aSrc, ea0, ea1, alphaW, s.AIdxQ);
+
+        // ---- 锚点修正：2bit 流锚点存 1bit（索引必须 <2），3bit 流锚点存 2bit（<4） ----
+        // 2bit 权重表严格对称（W4[3-i]=64-W4[i]），交换端点+翻转索引严格等价；
+        // 3bit 流的 W8 旧表不对称（官方 37/46 表对称、翻转严格等价），但最终采纳按写出字节的精确解码 SSE 裁决，
+        // 不会因此选到比模式 6 更差的块。两条流端点独立，互不影响。
+        int colorAnchorLimit = 1 << (colorBits - 1);   // 2bit→2, 3bit→4
+        int alphaAnchorLimit = 1 << (alphaBits - 1);
+        if (s.CIdxQ[0] >= colorAnchorLimit)
+        {
+            (q[0], q[3]) = (q[3], q[0]);
+            (q[1], q[4]) = (q[4], q[1]);
+            (q[2], q[5]) = (q[5], q[2]);
+            int max = (1 << colorBits) - 1;
+            for (int i = 0; i < 16; i++) s.CIdxQ[i] = max - s.CIdxQ[i];
+        }
+        if (s.AIdxQ[0] >= alphaAnchorLimit)
+        {
+            (qa0, qa1) = (qa1, qa0);
+            int max = (1 << alphaBits) - 1;
+            for (int i = 0; i < 16; i++) s.AIdxQ[i] = max - s.AIdxQ[i];
+        }
+
+        // ---- 打包（LSB-first；端点按通道成对，已实证） ----
+        Array.Clear(dst16, 0, 16);
+        int b = 0;
+        WriteBits(dst16, 0, ref b, 0x10, 5);            // mode 4
+        WriteBits(dst16, 0, ref b, (uint)rotation, 2);
+        WriteBits(dst16, 0, ref b, (uint)indexSelector, 1);
+        WriteBits(dst16, 0, ref b, (uint)q[0], 5);      // R0
+        WriteBits(dst16, 0, ref b, (uint)q[3], 5);      // R1
+        WriteBits(dst16, 0, ref b, (uint)q[1], 5);      // G0
+        WriteBits(dst16, 0, ref b, (uint)q[4], 5);      // G1
+        WriteBits(dst16, 0, ref b, (uint)q[2], 5);      // B0
+        WriteBits(dst16, 0, ref b, (uint)q[5], 5);      // B1
+        WriteBits(dst16, 0, ref b, (uint)qa0, 6);       // A0
+        WriteBits(dst16, 0, ref b, (uint)qa1, 6);       // A1
+
+        if (LastBlock4Debug != null)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.Append($"q=[{q[0]},{q[1]},{q[2]}|{q[3]},{q[4]},{q[5]}] qa=[{qa0},{qa1}] ");
+            sb.Append($"CIdxQ=[{string.Join(',', s.CIdxQ.Take(4))}...] ");
+            sb.Append($"AIdxQ=[{string.Join(',', s.AIdxQ.Take(4))}...] hex={Convert.ToHexString(dst16)}");
+            LastBlock4Debug = sb.ToString();
+        }
+
+        // 两条物理流顺序固定：先 2bit 宽流、后 3bit 宽流；selector 只决定角色归属
+        if (colorIn2Bit)
+        {
+            WriteIdxStream(dst16, 0, ref b, s.CIdxQ, 2);
+            WriteIdxStream(dst16, 0, ref b, s.AIdxQ, 3);
+        }
+        else
+        {
+            WriteIdxStream(dst16, 0, ref b, s.AIdxQ, 2);
+            WriteIdxStream(dst16, 0, ref b, s.CIdxQ, 3);
+        }
+
+        return err;
+    }
+
+    /// <summary>写一条索引流：锚点存 bits-1 位，其余 15 个 texel 各存 bits 位。</summary>
+    private static void WriteIdxStream(byte[] dst, int offset, ref int bit, int[] idx, int bits)
+    {
+        int anchorBits = bits - 1;
+        int anchorMask = (1 << anchorBits) - 1;
+        WriteBits(dst, offset, ref bit, (uint)(idx[0] & anchorMask), anchorBits);
+        for (int i = 1; i < 16; i++) WriteBits(dst, offset, ref bit, (uint)idx[i], bits);
+    }
+
+    /// <summary>测试钩子：强制用指定 rotation/indexSelector 编码单个 4x4 块（selftest 语义钉死用）。</summary>
+    internal static string LastBlock4Debug;
+
+    internal static byte[] EncodeSingleBlockMode4(byte[] px, int rotation, int indexSelector)
+    {
+        var s = new BlockScratch();
+        var dst = new byte[16];
+        EncodeMode4(px, s, rotation, indexSelector, dst);
+        return dst;
+    }
+
+    // ---------------- 模式 4 的索引计算与重拟合 ----------------
+
+    private static double ComputeColorIndices(byte[] px, BlockScratch s, int[] cSrc,
+        double[] e0, double[] e1, int[] weights, int[] idx)
+    {
+        int n = weights.Length;
+        // 预生成 n 级插值的候选颜色
+        Span<double> cr = stackalloc double[8], cg = stackalloc double[8], cb = stackalloc double[8];
+        for (int w = 0; w < n; w++)
+        {
+            double t = weights[w] / 64.0;
+            for (int k = 0; k < 3; k++)
+            {
+                double v = e0[k] + (e1[k] - e0[k]) * t;
+                if (k == 0) cr[w] = v; else if (k == 1) cg[w] = v; else cb[w] = v;
+            }
+        }
+
+        double total = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            double r = px[i * 4 + cSrc[0]], g = px[i * 4 + cSrc[1]], b = px[i * 4 + cSrc[2]];
+            int best = 0; double bestErr = double.MaxValue;
+            for (int w = 0; w < n; w++)
+            {
+                double dr = cr[w] - r, dg = cg[w] - g, db = cb[w] - b;
+                double e = dr * dr + dg * dg + db * db;
+                if (e < bestErr) { bestErr = e; best = w; }
+            }
+            idx[i] = best;
+            total += bestErr;
+        }
+        return total;
+    }
+
+    private static double ComputeAlphaIndices(byte[] px, BlockScratch s, int aSrc,
+        double e0, double e1, int[] weights, int[] idx)
+    {
+        int n = weights.Length;
+        for (int w = 0; w < n; w++)
+            s.ACand[w] = e0 + (e1 - e0) * (weights[w] / 64.0);
+
+        double total = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            double v = px[i * 4 + aSrc];
+            int best = 0; double bestErr = double.MaxValue;
+            for (int w = 0; w < n; w++)
+            {
+                double d = s.ACand[w] - v;
+                double e = d * d;
+                if (e < bestErr) { bestErr = e; best = w; }
+            }
+            idx[i] = best;
+            total += bestErr;
+        }
+        return total;
+    }
+
+    /// <summary>与 ComputeColorIndices 相同，但端点是量化后展开的固定值（不做重拟合）。</summary>
+    private static double ComputeColorIndicesExpanded(byte[] px, BlockScratch s, int[] cSrc,
+        double r0, double g0, double b0, double r1, double g1, double b1, int[] weights, int[] idx)
+    {
+        int n = weights.Length;
+        Span<double> cr = stackalloc double[8], cg = stackalloc double[8], cb = stackalloc double[8];
+        for (int w = 0; w < n; w++)
+        {
+            double t = weights[w] / 64.0;
+            cr[w] = r0 + (r1 - r0) * t;
+            cg[w] = g0 + (g1 - g0) * t;
+            cb[w] = b0 + (b1 - b0) * t;
+        }
+
+        double total = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            double r = px[i * 4 + cSrc[0]], g = px[i * 4 + cSrc[1]], b = px[i * 4 + cSrc[2]];
+            int best = 0; double bestErr = double.MaxValue;
+            for (int w = 0; w < n; w++)
+            {
+                double dr = cr[w] - r, dg = cg[w] - g, db = cb[w] - b;
+                double e = dr * dr + dg * dg + db * db;
+                if (e < bestErr) { bestErr = e; best = w; }
+            }
+            idx[i] = best;
+            total += bestErr;
+        }
+        return total;
+    }
+
+    private static double ComputeAlphaIndicesExpanded(byte[] px, BlockScratch s, int aSrc,
+        double ea0, double ea1, int[] weights, int[] idx)
+    {
+        int n = weights.Length;
+        for (int w = 0; w < n; w++)
+            s.ACand[w] = ea0 + (ea1 - ea0) * (weights[w] / 64.0);
+
+        double total = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            double v = px[i * 4 + aSrc];
+            int best = 0; double bestErr = double.MaxValue;
+            for (int w = 0; w < n; w++)
+            {
+                double d = s.ACand[w] - v;
+                double e = d * d;
+                if (e < bestErr) { bestErr = e; best = w; }
+            }
+            idx[i] = best;
+            total += bestErr;
+        }
+        return total;
+    }
+
+    private static bool RefitColor(byte[] px, BlockScratch s, int[] cSrc, int[] idx, int[] weights,
+        double[] e0, double[] e1)
+    {
+        for (int i = 0; i < 16; i++) s.CT[i] = weights[idx[i]] / 64.0;
+
+        bool changed = false;
+        for (int k = 0; k < 3; k++)
+        {
+            int ch = cSrc[k];
+            double s11 = 0, s12 = 0, s22 = 0, b1 = 0, b2 = 0;
+            for (int i = 0; i < 16; i++)
+            {
+                double t = s.CT[i], u = 1 - t, v = px[i * 4 + ch];
+                s11 += u * u; s12 += u * t; s22 += t * t;
+                b1 += u * v; b2 += t * v;
+            }
+            double det = s11 * s22 - s12 * s12;
+            if (Math.Abs(det) < 1e-9) continue;
+
+            double a = Math.Clamp((b1 * s22 - b2 * s12) / det, 0, 255);
+            double bb = Math.Clamp((b2 * s11 - b1 * s12) / det, 0, 255);
+            if (Math.Abs(a - e0[k]) > 1e-9 || Math.Abs(bb - e1[k]) > 1e-9) changed = true;
+            e0[k] = a; e1[k] = bb;
+        }
+        return changed;
+    }
+
+    private static bool RefitAlpha(byte[] px, BlockScratch s, int aSrc, int[] idx, int[] weights,
+        ref double e0, ref double e1)
+    {
+        double s11 = 0, s12 = 0, s22 = 0, b1 = 0, b2 = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            double t = weights[idx[i]] / 64.0, u = 1 - t, v = px[i * 4 + aSrc];
+            s11 += u * u; s12 += u * t; s22 += t * t;
+            b1 += u * v; b2 += t * v;
+        }
+        double det = s11 * s22 - s12 * s12;
+        if (Math.Abs(det) < 1e-9) return false;
+
+        double a = Math.Clamp((b1 * s22 - b2 * s12) / det, 0, 255);
+        double bb = Math.Clamp((b2 * s11 - b1 * s12) / det, 0, 255);
+        bool changed = Math.Abs(a - e0) > 1e-9 || Math.Abs(bb - e1) > 1e-9;
+        e0 = a; e1 = bb;
+        return changed;
+    }
+
+    /// <summary>量化到 n bit（无 p-bit 约束，比模式 6 简单：就近取整 + 夹取）。</summary>
+    private static int QuantizeN(double v, int bits)
+    {
+        int levels = (1 << bits) - 1;
+        int q = (int)Math.Round(v / 255.0 * levels);
+        return Math.Clamp(q, 0, levels);
+    }
+
+    /// <summary>解码器端的位复制展开（unorm）：5bit→8bit、6bit→8bit。</summary>
+    private static double Expand(int q, int bits)
+    {
+        int shifted = bits == 5 ? (q << 3) | (q >> 2) : (q << 2) | (q >> 4);
+        return shifted;
+    }
+
+    // ---------------- 模式 6 的私有实现（v2 原样复制） ----------------
+
+    private static double Probe(byte[] px, BlockScratch s, Span<double> e0, Span<double> e1)
+    {
+        double err = ComputeIndices6(px, e0, e1, s.Idx, s.Cand);
+        Refit6(px, s.Idx, e0, e1, s.T);
+        return err;
+    }
+
+    private static double FinalizeMode6(byte[] px, BlockScratch s, Span<double> e0, Span<double> e1, double startErr,
+                                        Span<int> outQ0, Span<int> outQ1, Span<int> outIdx)
+    {
+        Span<int> idx = s.Idx;
+        Span<double> cand = s.Cand;
+        Span<double> bestE0 = s.BestE0, bestE1 = s.BestE1;
+
+        double bestErr = startErr;
+        for (int c = 0; c < 4; c++) { bestE0[c] = e0[c]; bestE1[c] = e1[c]; }
+
+        double prev = startErr;
+        for (int it = 0; it < RemainingIterations; it++)
+        {
+            double err = ComputeIndices6(px, e0, e1, idx, cand);
+            if (err < bestErr)
+            {
+                bestErr = err;
+                for (int c = 0; c < 4; c++) { bestE0[c] = e0[c]; bestE1[c] = e1[c]; }
+            }
+            if (err > prev * (1 - EarlyStopRatio)) break;
+            prev = err;
+            if (!Refit6(px, idx, e0, e1, s.T)) break;
+        }
+
+        Span<double> f0 = s.F0, f1 = s.F1;
+        Span<int> q0 = s.Q0, q1 = s.Q1;
+
+        double qErr = double.MaxValue;
+        for (int p = 0; p < 2; p++)
+        {
+            for (int c = 0; c < 4; c++)
+            {
+                q0[c] = Quantize6(bestE0[c], p);
+                q1[c] = Quantize6(bestE1[c], p);
+                f0[c] = q0[c];
+                f1[c] = q1[c];
+            }
+            double err = ComputeIndices6(px, f0, f1, idx, cand);
+            if (err < qErr)
+            {
+                qErr = err;
+                for (int c = 0; c < 4; c++) { outQ0[c] = q0[c]; outQ1[c] = q1[c]; }
+                for (int i = 0; i < 16; i++) outIdx[i] = idx[i];
+            }
+        }
+        return qErr;
+    }
+
+    private static void InitFromBoundingBox(byte[] px, Span<double> e0, Span<double> e1)
+    {
+        for (int c = 0; c < 4; c++)
+        {
+            int min = 255, max = 0;
+            for (int i = 0; i < 16; i++)
+            {
+                int v = px[i * 4 + c];
+                if (v < min) min = v;
+                if (v > max) max = v;
+            }
+            e0[c] = min;
+            e1[c] = max;
+        }
+    }
+
+    private static void InitFromAxis(byte[] px, BlockScratch s, Span<double> e0, Span<double> e1)
+    {
+        Span<double> mean = s.Mean;
+        Span<double> axis = s.Axis;
+        ComputeAxis(px, mean, axis, s.Mat);
+
+        double projMin = double.MaxValue, projMax = double.MinValue;
+        for (int i = 0; i < 16; i++)
+        {
+            double proj =
+                (px[i * 4] - mean[0]) * axis[0] +
+                (px[i * 4 + 1] - mean[1]) * axis[1] +
+                (px[i * 4 + 2] - mean[2]) * axis[2] +
+                (px[i * 4 + 3] - mean[3]) * axis[3];
+            if (proj < projMin) projMin = proj;
+            if (proj > projMax) projMax = proj;
+        }
+        for (int c = 0; c < 4; c++)
+        {
+            e0[c] = Math.Clamp(mean[c] + axis[c] * projMin, 0, 255);
+            e1[c] = Math.Clamp(mean[c] + axis[c] * projMax, 0, 255);
+        }
+    }
+
+    private static void ComputeAxis(byte[] px, Span<double> mean, Span<double> axis, Span<double> m)
+    {
+        double sr = 0, sg = 0, sb = 0, sa = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            sr += px[i * 4]; sg += px[i * 4 + 1]; sb += px[i * 4 + 2]; sa += px[i * 4 + 3];
+        }
+        mean[0] = sr / 16.0; mean[1] = sg / 16.0; mean[2] = sb / 16.0; mean[3] = sa / 16.0;
+
+        for (int i = 0; i < 16; i++) m[i] = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            double dr = px[i * 4] - mean[0], dg = px[i * 4 + 1] - mean[1];
+            double db = px[i * 4 + 2] - mean[2], da = px[i * 4 + 3] - mean[3];
+            m[0] += dr * dr; m[1] += dr * dg; m[2] += dr * db; m[3] += dr * da;
+            m[5] += dg * dg; m[6] += dg * db; m[7] += dg * da;
+            m[10] += db * db; m[11] += db * da; m[15] += da * da;
+        }
+        m[4] = m[1]; m[8] = m[2]; m[12] = m[3];
+        m[9] = m[6]; m[13] = m[7]; m[14] = m[11];
+
+        axis[0] = axis[1] = axis[2] = axis[3] = 1.0;
+        if (!Normalize(axis)) { axis[0] = axis[1] = axis[2] = axis[3] = 0; return; }
+        for (int it = 0; it < PowerIterations; it++)
+        {
+            double y0 = m[0] * axis[0] + m[1] * axis[1] + m[2] * axis[2] + m[3] * axis[3];
+            double y1 = m[4] * axis[0] + m[5] * axis[1] + m[6] * axis[2] + m[7] * axis[3];
+            double y2 = m[8] * axis[0] + m[9] * axis[1] + m[10] * axis[2] + m[11] * axis[3];
+            double y3 = m[12] * axis[0] + m[13] * axis[1] + m[14] * axis[2] + m[15] * axis[3];
+            axis[0] = y0; axis[1] = y1; axis[2] = y2; axis[3] = y3;
+            if (!Normalize(axis)) { axis[0] = axis[1] = axis[2] = axis[3] = 0; return; }
+        }
+    }
+
+    private static bool Normalize(Span<double> v)
+    {
+        double n = Math.Sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]);
+        if (n < 1e-12) return false;
+        v[0] /= n; v[1] /= n; v[2] /= n; v[3] /= n;
+        return true;
+    }
+
+    private static int Quantize6(double v, int parity)
+    {
+        int r = (int)Math.Round(v);
+        if ((r & 1) != parity)
+        {
+            double dLow = v - (r - 1), dHigh = (r + 1) - v;
+            r += dLow <= dHigh ? -1 : 1;
+        }
+        if (r < 0) r = parity;
+        if (r > 255) r = 255 - (parity == 0 ? 1 : 0);
+        return r;
+    }
+
+    private static double ComputeIndices6(byte[] px, Span<double> e0, Span<double> e1,
+                                           Span<int> idx, Span<double> cand)
+    {
+        for (int k = 0; k < 16; k++)
+        {
+            int weight = W16[k];
+            int inv = 64 - weight;
+            for (int c = 0; c < 4; c++)
+                cand[k * 4 + c] = (e0[c] * inv + e1[c] * weight) * (1.0 / 64.0);
+        }
+        double total = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            double r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2], a = px[i * 4 + 3];
+            int best = 0;
+            double bestError = double.MaxValue;
+            for (int j = 0; j < 16; j++)
+            {
+                double dr = cand[j * 4] - r, dg = cand[j * 4 + 1] - g;
+                double db = cand[j * 4 + 2] - b, da = cand[j * 4 + 3] - a;
+                double error = dr * dr + dg * dg + db * db + da * da;
+                if (error < bestError) { bestError = error; best = j; }
+            }
+            idx[i] = best;
+            total += bestError;
+        }
+        return total;
+    }
+
+    private static bool Refit6(byte[] px, Span<int> idx, Span<double> e0, Span<double> e1, Span<double> t)
+    {
+        for (int i = 0; i < 16; i++) t[i] = W16[idx[i]] / 64.0;
+        bool changed = false;
+        for (int c = 0; c < 4; c++)
+        {
+            double s11 = 0, s12 = 0, s22 = 0, b1 = 0, b2 = 0;
+            for (int i = 0; i < 16; i++)
+            {
+                double ti = t[i], u = 1 - ti, v = px[i * 4 + c];
+                s11 += u * u; s12 += u * ti; s22 += ti * ti;
+                b1 += u * v; b2 += ti * v;
+            }
+            double det = s11 * s22 - s12 * s12;
+            if (Math.Abs(det) < 1e-9) continue;
+            double a = Math.Clamp((b1 * s22 - b2 * s12) / det, 0, 255);
+            double bb = Math.Clamp((b2 * s11 - b1 * s12) / det, 0, 255);
+            if (Math.Abs(a - e0[c]) > 1e-9 || Math.Abs(bb - e1[c]) > 1e-9) changed = true;
+            e0[c] = a; e1[c] = bb;
+        }
+        return changed;
+    }
+
+    // ---------------- 解码器口径的误差复算（仅模式 4 / 模式 6） ----------------
+
+    /// <summary>
+    /// 按 BC7 规范（整数插值、端点扩展到 8bit）解码一个最终写出的 16 字节模式 4/6 块，
+    /// 返回与 16 个 RGBA 源像素的平方误差和（SSE）。v3 只用它做最终采纳裁决，
+    /// 不参与编码迭代。模式 6 与独立解码器（BCnEncoder）逐像素一致；模式 4 因默认 W8 旧表
+    /// 与官方规范表（W8Bcn）在索引 4/5 上相差 1 级，须用 MeasureDecodedErrorBcn 对齐。
+    /// </summary>
+    internal static double MeasureDecodedError(byte[] px, byte[] block)
+        => MeasureDecodedError(px, block, W8);
+
+    /// <summary>w8 允许替换 3bit 权重表（W8=旧错误表 / W8Bcn=官方规范表）；模式 6 不受影响。</summary>
+    internal static double MeasureDecodedError(byte[] px, byte[] block, int[] w8)
+    {
+        int mode = block[0] & 0x7f;
+        if (mode == 0x40) return DecodedErrorMode6(px, block);
+        if ((block[0] & 0x1f) == 0x10) return DecodedErrorMode4(px, block, w8);
+        throw new InvalidOperationException($"不是模式 4/6 的 BC7 块（首字节 0x{block[0]:X2}）");
+    }
+
+    private static double DecodedErrorMode6(byte[] px, byte[] block)
+    {
+        Span<int> e0 = stackalloc int[4];
+        Span<int> e1 = stackalloc int[4];
+        Span<int> idx = stackalloc int[16];
+        int bit = 0;
+        ReadBits(block, ref bit, 7); // mode
+        for (int c = 0; c < 4; c++)
+        {
+            e0[c] = ReadBits(block, ref bit, 7);
+            e1[c] = ReadBits(block, ref bit, 7);
+        }
+        int p0 = ReadBits(block, ref bit, 1);
+        int p1 = ReadBits(block, ref bit, 1);
+        for (int c = 0; c < 4; c++)
+        {
+            e0[c] = (e0[c] << 1) | p0;
+            e1[c] = (e1[c] << 1) | p1;
+        }
+        idx[0] = ReadBits(block, ref bit, 3);
+        for (int i = 1; i < 16; i++) idx[i] = ReadBits(block, ref bit, 4);
+
+        double total = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            int w = W16[idx[i]], inv = 64 - w;
+            for (int c = 0; c < 4; c++)
+            {
+                int v = (e0[c] * inv + e1[c] * w + 32) >> 6;
+                double d = v - px[i * 4 + c];
+                total += d * d;
+            }
+        }
+        return total;
+    }
+
+    private static double DecodedErrorMode4(byte[] px, byte[] block, int[] w8)
+    {
+        int bit = 0;
+        ReadBits(block, ref bit, 5); // mode
+        int rotation = ReadBits(block, ref bit, 2);
+        int selector = ReadBits(block, ref bit, 1);
+
+        int r0 = ReadBits(block, ref bit, 5), r1 = ReadBits(block, ref bit, 5);
+        int g0 = ReadBits(block, ref bit, 5), g1 = ReadBits(block, ref bit, 5);
+        int b0 = ReadBits(block, ref bit, 5), b1 = ReadBits(block, ref bit, 5);
+        int a0 = ReadBits(block, ref bit, 6), a1 = ReadBits(block, ref bit, 6);
+
+        // 两条物理流固定：先 2bit（锚点 1bit + 15×2bit），后 3bit（锚点 2bit + 15×3bit）
+        Span<int> idx2 = stackalloc int[16];
+        Span<int> idx3 = stackalloc int[16];
+        idx2[0] = ReadBits(block, ref bit, 1);
+        for (int i = 1; i < 16; i++) idx2[i] = ReadBits(block, ref bit, 2);
+        idx3[0] = ReadBits(block, ref bit, 2);
+        for (int i = 1; i < 16; i++) idx3[i] = ReadBits(block, ref bit, 3);
+
+        // selector=0 → 颜色用 2bit 流、alpha 用 3bit 流；selector=1 互换角色
+        Span<int> colorIdx = selector == 0 ? idx2 : idx3;
+        Span<int> alphaIdx = selector == 0 ? idx3 : idx2;
+        int[] colorW = selector == 0 ? W4 : w8;
+        int[] alphaW = selector == 0 ? w8 : W4;
+
+        int R0 = (r0 << 3) | (r0 >> 2), R1 = (r1 << 3) | (r1 >> 2);
+        int G0 = (g0 << 3) | (g0 >> 2), G1 = (g1 << 3) | (g1 >> 2);
+        int B0 = (b0 << 3) | (b0 >> 2), B1 = (b1 << 3) | (b1 >> 2);
+        int A0 = (a0 << 2) | (a0 >> 4), A1 = (a1 << 2) | (a1 >> 4);
+
+        double total = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            int wc = colorW[colorIdx[i]], invc = 64 - wc;
+            int wa = alphaW[alphaIdx[i]], inva = 64 - wa;
+            int cr = (R0 * invc + R1 * wc + 32) >> 6;
+            int cg = (G0 * invc + G1 * wc + 32) >> 6;
+            int cb = (B0 * invc + B1 * wc + 32) >> 6;
+            int av = (A0 * inva + A1 * wa + 32) >> 6;
+
+            // rotation：alpha 槽的结果输出到被旋转的通道，颜色槽的 3 个分量填其余通道
+            int o0, o1, o2, o3;
+            switch (rotation)
+            {
+                case 1: o0 = av; o1 = cg; o2 = cb; o3 = cr; break;
+                case 2: o0 = cr; o1 = av; o2 = cb; o3 = cg; break;
+                case 3: o0 = cr; o1 = cg; o2 = av; o3 = cb; break;
+                default: o0 = cr; o1 = cg; o2 = cb; o3 = av; break;
+            }
+
+            double d0 = o0 - px[i * 4], d1 = o1 - px[i * 4 + 1], d2 = o2 - px[i * 4 + 2], d3 = o3 - px[i * 4 + 3];
+            total += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+        }
+        return total;
+    }
+
+    private static int ReadBits(byte[] src, ref int bit, int count)
+    {
+        int value = 0;
+        for (int i = 0; i < count; i++)
+        {
+            if (((src[bit >> 3] >> (bit & 7)) & 1) != 0) value |= 1 << i;
+            bit++;
+        }
+        return value;
+    }
+
+    private static void WriteBits(byte[] dst, int offset, ref int bit, uint value, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            if (((value >> i) & 1) != 0)
+                dst[offset + (bit >> 3)] |= (byte)(1 << (bit & 7));
+            bit++;
+        }
+    }
+}
