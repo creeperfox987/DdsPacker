@@ -1124,6 +1124,9 @@ internal static class SelfTest
             // ---------------- 场景 L：PNG 解码黄金样本（含负例） ----------------
             PngGoldenTests.Run((name, ok, detail) => Check(name, ok, detail));
 
+            // ---------------- 场景 N：V8（MoE 噪声判别稀疏专家路由）正确性与护栏 ----------------
+            RunScenarioNV8(root);
+
             if (perf)
             {
                 // 1024x1024 估计真实大图集的耗时（4GB / i3 机器上跑这个更有参考意义）
@@ -1151,6 +1154,342 @@ internal static class SelfTest
     }
 
     /// <summary>把块数据解码回来，算与源图的 RGBA 平均绝对误差。</summary>
+    private static void RunScenarioNV8(string root)
+    {
+        void ResetV8Stats()
+        {
+            Bc7V8Encoder.TrackStats = true;
+            Bc7V8Encoder.BlockCacheEnabled = false;
+            Bc7V8Encoder.ForceSerial = true;
+            Bc7V8Encoder.ClearBlockCache();
+            Bc7V8Encoder.ResetStats();
+        }
+        void RestoreV8()
+        {
+            Bc7V8Encoder.TrackStats = false;
+            Bc7V8Encoder.BlockCacheEnabled = true;
+            Bc7V8Encoder.ForceSerial = false;
+            Bc7V8Encoder.ResetStats();
+            Bc7V8Encoder.ClearBlockCache();
+        }
+        byte[] Tile(byte[] blk, int nBlocks)
+        {
+            int side = (int)Math.Ceiling(Math.Sqrt(nBlocks));
+            int w = side * 4, h = side * 4;
+            var img = new byte[w * h * 4];
+            for (int by = 0; by < side; by++) for (int bx = 0; bx < side; bx++)
+                for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++)
+                {
+                    int di = ((by * 4 + y) * w + (bx * 4 + x)) * 4;
+                    int si = (y * 4 + x) * 4;
+                    img[di] = blk[si]; img[di + 1] = blk[si + 1]; img[di + 2] = blk[si + 2]; img[di + 3] = blk[si + 3];
+                }
+            return img;
+        }
+        byte[] RandBlock(int seed)
+        {
+            var r = new Random(seed); var b = new byte[64]; r.NextBytes(b); return b;
+        }
+
+        // N1 双口径结构门（>=5120 个非缓存块）
+        try
+        {
+            RestoreV8();
+            Bc7V8Encoder.BlockCacheEnabled = false;
+            int bad = 0, totalB = 0;
+            for (int im = 0; im < 20; im++)
+            {
+                var rnd = new Random(5000 + im);
+                var img = new byte[64 * 64 * 4]; rnd.NextBytes(img);
+                byte[] enc = Bc7V8Encoder.Encode(img, 64, 64);
+                for (int bi = 0; bi < 256; bi++)
+                {
+                    totalB++;
+                    byte[] blk = enc.Skip(bi * 16).Take(16).ToArray();
+                    if ((blk[0] & 0x1F) != 0x10) continue; // 非模式 4 跳过
+                    var px = new byte[64];
+                    int bx = (bi % 16) * 4, by = (bi / 16) * 4;
+                    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) Buffer.BlockCopy(img, ((by + y) * 64 + (bx + x)) * 4, px, (y * 4 + x) * 4, 4);
+                    byte[] m6 = Bc7V8Encoder.EncodeSingleBlockMode6(px);
+                    double e6 = Bc7V8Encoder.MeasureDecodedErrorSpec(px, m6);
+                    double es = Bc7V8Encoder.MeasureDecodedErrorSpec(px, blk), el = Bc7V8Encoder.MeasureDecodedErrorLegacy(px, blk);
+                    if (!(es < e6 && el < e6)) bad++;
+                }
+            }
+            Check("N1 V8 模式4采纳块双口径严格优于自身模式6（>=5120块）", bad == 0 && totalB >= 5120, $"blocks={totalB} bad={bad}");
+        }
+        finally { RestoreV8(); }
+
+        // N2 BCn 解码有效性与 NPOT
+        try
+        {
+            RestoreV8();
+            int fail = 0;
+            int[,] sizes = { { 1, 1 }, { 3, 3 }, { 5, 7 }, { 17, 33 }, { 302, 200 } };
+            for (int i = 0; i < sizes.GetLength(0); i++)
+            {
+                int w = sizes[i, 0], h = sizes[i, 1];
+                var img = new byte[w * h * 4]; new Random(100 + i).NextBytes(img);
+                byte[] enc = Bc7V8Encoder.Encode(img, w, h);
+                var dec = new BcDecoder().DecodeRaw(enc, w, h, CompressionFormat.Bc7);
+                if (dec == null || dec.Length != w * h) fail++;
+            }
+            var flat = new byte[32 * 32 * 4]; for (int i = 0; i < 32 * 32; i++) { flat[i * 4] = 100; flat[i * 4 + 1] = 120; flat[i * 4 + 2] = 140; flat[i * 4 + 3] = 255; }
+            double psnr = 10 * Math.Log10(255.0 * 255.0 / Math.Max(1e-9, AvgSq(new BcDecoder().DecodeRaw(Bc7V8Encoder.Encode(flat, 32, 32), 32, 32, CompressionFormat.Bc7), flat)));
+            Check("N2 V8 输出 BCn 可解码且 NPOT 尺寸覆盖有效", fail == 0 && psnr >= 10.0, $"fail={fail} flatPSNR={psnr:F2}");
+        }
+        catch (Exception ex) { Check("N2 V8 输出 BCn 可解码且 NPOT 尺寸覆盖有效", false, ex.Message); }
+        finally { RestoreV8(); }
+
+        // N3 缓存/串并行/TrackStats 字节一致
+        try
+        {
+            var rnd = new Random(777); var img = new byte[302 * 200 * 4]; rnd.NextBytes(img);
+            byte[] reference;
+            RestoreV8(); reference = Bc7V8Encoder.Encode(img, 302, 200);
+            bool allEq = true;
+            foreach (bool cacheOn in new[] { true, false })
+                foreach (bool serial in new[] { true, false })
+                    foreach (bool st in new[] { true, false })
+                    {
+                        Bc7V8Encoder.TrackStats = st; Bc7V8Encoder.BlockCacheEnabled = cacheOn; Bc7V8Encoder.ForceSerial = serial; Bc7V8Encoder.ClearBlockCache();
+                        byte[] o1 = Bc7V8Encoder.Encode(img, 302, 200);
+                        byte[] o2 = Bc7V8Encoder.Encode(img, 302, 200);
+                        if (!o1.AsSpan().SequenceEqual(reference) || !o2.AsSpan().SequenceEqual(reference)) allEq = false;
+                    }
+            Check("N3 缓存开/关、冷热、串并行、TrackStats 下输出逐字节一致", allEq);
+        }
+        finally { RestoreV8(); }
+
+        // N4 与 V7 缓存隔离
+        try
+        {
+            RestoreV8();
+            Bc7V8Encoder.BlockCacheEnabled = true; Bc7V7Encoder.BlockCacheEnabled = true; Bc7V7Encoder.TrackStats = false;
+            var imgA = new byte[128 * 128 * 4]; new Random(91).NextBytes(imgA);
+            Bc7V7Encoder.ClearBlockCache(); Bc7V8Encoder.ClearBlockCache();
+            byte[] onlyV8 = Bc7V8Encoder.Encode(imgA, 128, 128); long v8c1 = Bc7V8Encoder.BlockCacheCount;
+            Bc7V7Encoder.ClearBlockCache(); Bc7V8Encoder.ClearBlockCache();
+            byte[] v7a = Bc7V7Encoder.Encode(imgA, 128, 128); long v7c1 = Bc7V7Encoder.BlockCacheCount;
+            byte[] thenV8 = Bc7V8Encoder.Encode(imgA, 128, 128); long v7cAfter = Bc7V7Encoder.BlockCacheCount; long v8cAfter = Bc7V8Encoder.BlockCacheCount;
+            byte[] onlyV7 = v7a;
+            Check("N4 V8 与 V7 块缓存隔离互不污染",
+                  onlyV8.AsSpan().SequenceEqual(thenV8) && v8c1 == v8cAfter && v7c1 == v7cAfter && v7c1 > 0 && v8c1 > 0,
+                  $"v7={v7c1}/{v7cAfter} v8={v8c1}/{v8cAfter}");
+        }
+        finally { RestoreV8(); }
+
+        // N5 TrackStats 无副作用与重置
+        try
+        {
+            var img = new byte[128 * 128 * 4]; new Random(92).NextBytes(img);
+            RestoreV8();
+            byte[] bFalse = Bc7V8Encoder.Encode(img, 128, 128);
+            bool zeroOff = Bc7V8Encoder.StatMode4Configs == 0 && Bc7V8Encoder.StatE0 == 0 && Bc7V8Encoder.StatE1 == 0 && Bc7V8Encoder.StatE2 == 0 && Bc7V8Encoder.StatE3 == 0;
+            ResetV8Stats();
+            byte[] bTrue = Bc7V8Encoder.Encode(img, 128, 128);
+            bool nonzeroOn = Bc7V8Encoder.StatMode4Configs > 0;
+            Check("N5 TrackStats=false 计数不增长、开关统计输出字节一致", zeroOff && nonzeroOn && bFalse.AsSpan().SequenceEqual(bTrue));
+        }
+        finally { RestoreV8(); }
+
+        // N6 rot1==0 去重（E1 跳过，覆盖 M 段与 H 段）与计数上限
+        try
+        {
+            byte[] midBlk = null;
+            for (int s = 1; s <= 200 && midBlk == null; s++)
+            {
+                var r = new Random(s); var b = new byte[64];
+                for (int i = 0; i < 16; i++) { b[i * 4] = (byte)(128 + r.Next(-8, 9)); b[i * 4 + 1] = (byte)(128 + r.Next(-8, 9)); b[i * 4 + 2] = (byte)(128 + r.Next(-8, 9)); b[i * 4 + 3] = (byte)(128 + r.Next(-30, 31)); }
+                double[] vs = new double[4];
+                for (int c = 0; c < 4; c++) { double sm = 0, s2 = 0; for (int i = 0; i < 16; i++) { double v = b[i * 4 + c]; sm += v; s2 += v * v; } double m = sm / 16; vs[c] = s2 / 16 - m * m; }
+                double e = Bc7V8Encoder.MeasureBlock6ResidualForTest(b);
+                if (vs[3] > vs[0] && vs[3] > vs[1] && vs[3] > vs[2] && e > 96.0 && e <= 4096.0) midBlk = b;
+            }
+            byte[] hiBlk = null;
+            for (int s = 1; s <= 200 && hiBlk == null; s++)
+            {
+                var r = new Random(s); var b = new byte[64]; r.NextBytes(b);
+                double[] vs = new double[4];
+                for (int c = 0; c < 4; c++) { double sm = 0, s2 = 0; for (int i = 0; i < 16; i++) { double v = b[i * 4 + c]; sm += v; s2 += v * v; } double m = sm / 16; vs[c] = s2 / 16 - m * m; }
+                double e = Bc7V8Encoder.MeasureBlock6ResidualForTest(b);
+                if (vs[3] > vs[0] && vs[3] > vs[1] && vs[3] > vs[2] && e > 4096.0) hiBlk = b;
+            }
+            if (midBlk == null || hiBlk == null) { Check("N6 前置可构造双段 rot1==0 测试块", false); return; }
+            var flat = new byte[64]; for (int i = 0; i < 16; i++) { flat[i * 4] = 128; flat[i * 4 + 1] = 128; flat[i * 4 + 2] = 128; flat[i * 4 + 3] = 255; }
+            // 4×4 网格对齐拼成 3 列 × 4 行（12 块，全部块对齐，无跨块像素混合）
+            var blocks = new[] { midBlk, hiBlk, flat, midBlk, hiBlk, flat, midBlk, hiBlk, flat, midBlk, hiBlk, flat };
+            int cols = 3, rows = 4, w = cols * 4, h = rows * 4;
+            var img = new byte[w * h * 4];
+            for (int k = 0; k < blocks.Length; k++) for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++)
+            {
+                int bx = (k % cols) * 4 + x, by = (k / cols) * 4 + y, di = (by * w + bx) * 4, si = (y * 4 + x) * 4;
+                img[di] = blocks[k][si]; img[di + 1] = blocks[k][si + 1]; img[di + 2] = blocks[k][si + 2]; img[di + 3] = blocks[k][si + 3];
+            }
+            ResetV8Stats();
+            Bc7V8Encoder.Encode(img, w, h);
+            long gate = Bc7V8Encoder.StatGateHits, cfg = Bc7V8Encoder.StatMode4Configs;
+            long sumE = Bc7V8Encoder.StatE0 + Bc7V8Encoder.StatE1 + Bc7V8Encoder.StatE2 + Bc7V8Encoder.StatE3;
+            bool ok = gate >= 2 && Bc7V8Encoder.StatE1 == 0 && Bc7V8Encoder.StatE0 == gate && cfg == sumE && cfg <= (long)Bc7V8Encoder.MaxExpertsConst * gate;
+            Check("N6 R3 rot1==0 时 E1 去重跳过且跨 M/H 段计数对账成立", ok, $"gate={gate} E0={Bc7V8Encoder.StatE0} cfg={cfg} maxE={Bc7V8Encoder.MaxExpertsConst}");
+        }
+        finally { RestoreV8(); }
+
+        // N7 重残差 frob 噪声判别门精确触发
+        try
+        {
+            byte[] noiseBlk = null;
+            for (int seed = 1; seed < 500; seed++)
+            {
+                var cand = RandBlock(seed * 31 + 7);
+                if (Bc7V8Encoder.MeasureBlock6ResidualForTest(cand) > 4096.0 && Bc7V8Encoder.ComputeFrobForTest(cand) < Bc7V8Encoder.ThetaFrobConst) { noiseBlk = cand; break; }
+            }
+            var smoothBlk = new byte[64];
+            for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) { int i = (y * 4 + x) * 4; byte v = (byte)(x * 60 + 15); smoothBlk[i] = v; smoothBlk[i + 1] = (byte)(v * 0.9); smoothBlk[i + 2] = (byte)(255 - v); smoothBlk[i + 3] = 255; }
+            bool pre = noiseBlk != null && Bc7V8Encoder.MeasureBlock6ResidualForTest(noiseBlk) > 4096.0
+                       && Bc7V8Encoder.ComputeFrobForTest(noiseBlk) < Bc7V8Encoder.ThetaFrobConst
+                       && Bc7V8Encoder.ComputeFrobForTest(noiseBlk) < Bc7V8Encoder.ComputeFrobForTest(smoothBlk);
+            if (noiseBlk != null)
+            {
+                ResetV8Stats();
+                Bc7V8Encoder.Encode(noiseBlk, 4, 4);
+                long g = Bc7V8Encoder.StatGateHits, c = Bc7V8Encoder.StatMode4Configs, e0 = Bc7V8Encoder.StatE0, e123 = Bc7V8Encoder.StatE1 + Bc7V8Encoder.StatE2 + Bc7V8Encoder.StatE3;
+                pre = pre && g == 1 && c == 1 && e0 == 1 && e123 == 0;
+            }
+            Check("N7 R3 重残差噪声判别块(err6>4096, frob<θ)仅执行 E0", pre);
+        }
+        finally { RestoreV8(); }
+
+        // N8 触发门 96 不变
+        try
+        {
+            var flat = new byte[64]; for (int i = 0; i < 16; i++) { flat[i * 4] = 128; flat[i * 4 + 1] = 128; flat[i * 4 + 2] = 128; flat[i * 4 + 3] = 255; }
+            byte[] img = Tile(flat, 16); // 16x16 px
+            ResetV8Stats();
+            Bc7V8Encoder.Encode(img, 16, 16);
+            Check("N8 err6<=96 平坦非空块不触发模式4（门96不变）", img.Length == 16 * 16 * 4 && Bc7V8Encoder.StatGateHits == 0 && Bc7V8Encoder.StatMode4Configs == 0);
+        }
+        finally { RestoreV8(); }
+
+        // N9 确定性计数可复现
+        try
+        {
+            var rnd = new Random(12345); var img = new byte[128 * 128 * 4]; rnd.NextBytes(img);
+            ResetV8Stats(); byte[] a = Bc7V8Encoder.Encode(img, 128, 128);
+            long g1 = Bc7V8Encoder.StatGateHits, c1 = Bc7V8Encoder.StatMode4Configs, e01 = Bc7V8Encoder.StatE0, e11 = Bc7V8Encoder.StatE1, e21 = Bc7V8Encoder.StatE2, e31 = Bc7V8Encoder.StatE3;
+            ResetV8Stats(); byte[] b = Bc7V8Encoder.Encode(img, 128, 128);
+            long g2 = Bc7V8Encoder.StatGateHits, c2 = Bc7V8Encoder.StatMode4Configs;
+            Check("N9 串行关缓存下两次统计计数与输出完全一致",
+                  g1 > 0 && c1 > 0 && g1 == g2 && c1 == c2 && e01 == Bc7V8Encoder.StatE0 && e11 == Bc7V8Encoder.StatE1 && e21 == Bc7V8Encoder.StatE2 && e31 == Bc7V8Encoder.StatE3 && a.AsSpan().SequenceEqual(b));
+        }
+        finally { RestoreV8(); }
+
+        // N10 BlockEncoder 显式路由与默认核对（当前默认 v7）
+        try
+        {
+            RestoreV8();
+            var img = new byte[64 * 64 * 4]; new Random(55).NextBytes(img);
+            var beV8 = new BlockEncoder(true, BCnEncoder.Encoder.CompressionQuality.Balanced, "v8");
+            var beDef = new BlockEncoder(true, BCnEncoder.Encoder.CompressionQuality.Balanced);
+            bool ok = beV8.EncodeLevel(img, 64, 64).AsSpan().SequenceEqual(Bc7V8Encoder.Encode(img, 64, 64)) &&
+                      beDef.EncodeLevel(img, 64, 64).AsSpan().SequenceEqual(Bc7V7Encoder.Encode(img, 64, 64)) &&
+                      new PackOptions().Encoder == "v7";
+            Check("N10 BlockEncoder --encoder v8 路由生效且默认仍为 v7", ok);
+        }
+        finally { RestoreV8(); }
+
+        // N11 CLI DXT5 显式 v8 告警与产物
+        try
+        {
+            RestoreV8();
+            string dir = Path.Combine(root, "v8_n11"); Directory.CreateDirectory(dir);
+            var src = new RgbaImage(32, 32);
+            for (int i = 0; i < src.Pixels.Length; i += 4) { src.Pixels[i] = 200; src.Pixels[i + 1] = 50; src.Pixels[i + 2] = 90; src.Pixels[i + 3] = 255; }
+            string png = Path.Combine(dir, "t.png"); PngCodec.Write(png, src);
+            string outD = Path.Combine(dir, "out"); Directory.CreateDirectory(outD);
+            var oldOut = Console.Out; var oldErr = Console.Error;
+            var swOut = new System.IO.StringWriter(); var swErr = new System.IO.StringWriter();
+            int rc;
+            try { Console.SetOut(swOut); Console.SetError(swErr); rc = Program.Main(new[] { "pack", png, "--format", "dxt5", "--encoder", "v8", "--out-dir", outD, "--no-zstd", "--overwrite" }); }
+            finally { Console.SetOut(oldOut); Console.SetError(oldErr); }
+            string logAll = swOut.ToString() + swErr.ToString();
+            string[] ddsFiles = Directory.GetFiles(outD, "*.dds");
+            bool fourcc = false;
+            if (ddsFiles.Length == 1)
+            {
+                byte[] fb = File.ReadAllBytes(ddsFiles[0]);
+                fourcc = fb.Length >= 88 && fb[84] == (byte)'D' && fb[85] == (byte)'X' && fb[86] == (byte)'T' && fb[87] == (byte)'5';
+            }
+            Check("N11 DXT5 显式 v8 触发忽略告警且输出 BC3/DXT5 格式", rc == 0 && fourcc && logAll.Contains("--encoder v8"), $"rc={rc} fourcc={fourcc}");
+        }
+        finally { RestoreV8(); }
+
+        // N12 E0 恒执行、总配置对账与中残差段 V7 逐字节直通验证
+        try
+        {
+            var rnd = new Random(77777); var img = new byte[128 * 128 * 4]; rnd.NextBytes(img);
+            ResetV8Stats();
+            Bc7V8Encoder.Encode(img, 128, 128);
+            long cfg = Bc7V8Encoder.StatMode4Configs, gate = Bc7V8Encoder.StatGateHits, e0 = Bc7V8Encoder.StatE0;
+            long sumE = e0 + Bc7V8Encoder.StatE1 + Bc7V8Encoder.StatE2 + Bc7V8Encoder.StatE3;
+            bool part1 = gate > 0 && e0 == gate && cfg == sumE && cfg <= (long)Bc7V8Encoder.MaxExpertsConst * gate;
+
+            // 后半：构造全部由 (96,4096] 门块与平坦非门块按 4x4 网格组成的图（0 个 err6>4096 块，>=64 个中残差门块）
+            var midPool = new List<byte[]>();
+            for (int k = 0; k < 72; k++)
+            {
+                var r = new Random(9000 + k * 17); var b = new byte[64];
+                for (int i = 0; i < 16; i++) { b[i * 4] = (byte)(128 + r.Next(-12, 13)); b[i * 4 + 1] = (byte)(128 + r.Next(-12, 13)); b[i * 4 + 2] = (byte)(128 + r.Next(-12, 13)); b[i * 4 + 3] = (byte)(128 + r.Next(-12, 13)); }
+                midPool.Add(b);
+            }
+            bool part2 = false; int midN = 0, hiN = 0, gateN = 0; bool eqV7 = false;
+            if (midPool.Count >= 64)
+            {
+                var flatB = new byte[64]; for (int i = 0; i < 16; i++) { flatB[i * 4] = 100; flatB[i * 4 + 1] = 110; flatB[i * 4 + 2] = 120; flatB[i * 4 + 3] = 255; }
+                // 12x12 = 144 块：偶数位放 mid 块、奇数位放 flat 块（共 72 个 mid 块），尺寸 48x48
+                int side = 12, W = side * 4; var im2 = new byte[W * W * 4];
+                for (int k = 0; k < side * side; k++)
+                {
+                    byte[] srcB = (k % 2 == 0) ? midPool[(k / 2) % midPool.Count] : flatB;
+                    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++)
+                    {
+                        int bx = (k % side) * 4 + x, by = (k / side) * 4 + y, di = (by * W + bx) * 4, si = (y * 4 + x) * 4;
+                        for (int c = 0; c < 4; c++) im2[di + c] = srcB[si + c];
+                    }
+                }
+                // 按整图 4x4 网格逐块用 MeasureBlock6ResidualForTest 统计确认
+                for (int by = 0; by < W / 4; by++) for (int bx = 0; bx < W / 4; bx++)
+                {
+                    var px = new byte[64];
+                    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) Buffer.BlockCopy(im2, ((by * 4 + y) * W + bx * 4 + x) * 4, px, (y * 4 + x) * 4, 4);
+                    double e = Bc7V8Encoder.MeasureBlock6ResidualForTest(px);
+                    if (e > 96.0) gateN++;
+                    if (e > 96.0 && e <= 4096.0) midN++;
+                    if (e > 4096.0) hiN++;
+                }
+                Bc7V8Encoder.BlockCacheEnabled = false; Bc7V8Encoder.TrackStats = false; Bc7V8Encoder.ClearBlockCache();
+                Bc7V7Encoder.BlockCacheEnabled = false; Bc7V7Encoder.TrackStats = false; Bc7V7Encoder.ClearBlockCache();
+                byte[] o8 = Bc7V8Encoder.Encode(im2, W, W), o7 = Bc7V7Encoder.Encode(im2, W, W);
+                eqV7 = o8.AsSpan().SequenceEqual(o7);
+                part2 = gateN >= 64 && midN >= 64 && hiN == 0 && eqV7;
+            }
+            Check("N12 R3 计数对账且中残差(96,4096]段输出与 V7 整图逐字节一致", part1 && part2,
+                  $"part1={part1} midN={midN} gateN={gateN} hiN={hiN} eqV7={eqV7}");
+        }
+        finally { RestoreV8(); }
+    }
+
+    private static double AvgSq(ColorRgba32[] dec, byte[] rgba)
+    {
+        double s = 0;
+        for (int i = 0; i < rgba.Length / 4; i++)
+        {
+            int dr = dec[i].r - rgba[i * 4], dg = dec[i].g - rgba[i * 4 + 1], db = dec[i].b - rgba[i * 4 + 2], da = dec[i].a - rgba[i * 4 + 3];
+            s += (double)dr * dr + dg * dg + db * db + da * da;
+        }
+        return s / (rgba.Length / 4 * 4);
+    }
+
     /// <summary>场景 M 的参考实现：旧逐位 WriteBits（只取低 count 位），要求恰好 128 bit。</summary>
     private static byte[] RefBitWriter(uint[] values, int[] counts)
     {

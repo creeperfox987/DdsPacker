@@ -30,7 +30,7 @@ public static class Program
             case "version":
             case "--version":
             case "-v":
-                Console.WriteLine("DdsPacker 1.0.0");
+                Console.WriteLine("DdsPacker 1.0.1");
                 return 0;
 
             case "selftest":
@@ -120,7 +120,8 @@ public static class Program
                         else if (v is "v5") opts.Encoder = "v5";
                         else if (v is "v6") opts.Encoder = "v6";
                         else if (v is "v7") opts.Encoder = "v7";
-                        else throw new ArgumentException($"--encoder 只能是 v2/v3/v4/v5/v6/v7，收到 {v}");
+                        else if (v is "v8") opts.Encoder = "v8";
+                        else throw new ArgumentException($"--encoder 只能是 v2/v3/v4/v5/v6/v7/v8，收到 {v}");
                         encoderExplicit = true;
                         break;
                     }
@@ -227,10 +228,10 @@ public static class Program
   DdsPacker pack <目录|.atlas|.png> [选项]   把 PNG 打成 .dds.zstd
   DdsPacker verify <目录|.atlas> [--deep]    校验尺寸 / mip / Alpha；--out-dir 产物按输出目录的
                                              dds_packer_manifest.json 校验
-  DdsPacker bench <png> [--with-best] [--blocks] [--stats] [--no-cache] [--compare] [--ours v2|v3|v4|v5|v6|v7] [--spec] [--crop-alpha N] [--repeat N]
+  DdsPacker bench <png> [--with-best] [--blocks] [--stats] [--no-cache] [--compare] [--ours v2|v3|v4|v5|v6|v7|v8] [--spec] [--crop-alpha N] [--repeat N]
   DdsPacker bench <png> --pair v6,v7 [--repeat N] [--no-cache]
                                 比较 v1/v2/v3/v4/v5/v6（可选 BCn）编码器；--ours v7 时加入 v7（默认矩阵仍只跑 v1~v6）；
-                                --pair v6,v7 为 ABBA 配对计时（2 预热 pass + N=8 记录 pass）；--stats 打印 v3~v7 分阶段耗时，
+                                --pair v6,v7 为 ABBA 配对计时（2 预热 pass + N=8 记录 pass），其它组合如 v4,v8 走通用配对（仅计时展示）；--stats 打印支持项分阶段耗时，
                                 --no-cache 关闭块缓存，--compare 块级 SSE 对照，--crop-alpha 取 alpha 方差最大裁切，--repeat 交替重复取最短耗时
   DdsPacker selftest                         自检（不需要游戏资源）
   DdsPacker help                             显示本帮助
@@ -239,7 +240,8 @@ pack 选项:
   --format bc7|dxt5            目标格式，默认 bc7（老显卡不支持 BC7 时用 dxt5）
   --quality fast|balanced|best 默认 balanced。fast/balanced 用内置 BC7 编码器（对 BC7 当前两者等价）；
                                best 用 BCnEncoder 的 BC7 高质量模式，一张 2048 图要几分钟
-  --encoder v7|v6|v5|v4|v3|v2 BC7 快速编码器版本：v7 = 等价加速档（当前默认；与 v6 同机同 JIT 输出逐字节一致）；
+  --encoder v8|v7|v6|v5|v4|v3|v2 BC7 快速编码器版本：v7 = 等价加速档（当前默认；与 v6 同机同 JIT 输出逐字节一致）；
+                               v8 = 分段预算 MoE 稀疏专家路由档（R3，可选档；默认编码器仍为 v7；重残差 frob 判别 + 模式 4 专家池；浮点路径跨 JIT 不保证逐字节一致）；
                                v6 = 性价比档（基于 v5 校准核心、
                                模式 4 候选 4→2 + 删除无效 refit + 合并双口径解码；固定语料实测整图 PSNR ≥ v2（不保证任意输入/逐块），
                                耗时低于 v2/v3；不保证逐块不劣于 v2/v3，跨硬件不逐字节一致）；

@@ -11,7 +11,7 @@ internal sealed class PackOptions
 {
     public bool Bc7 = true;
     public CompressionQuality Quality = CompressionQuality.Balanced;
-    /// <summary>BC7 快速编码器版本：v7（当前默认，V6 等价加速版，同机同 JIT 输出逐字节一致）、v6（性价比档：基于 v5 校准核心、模式 4 候选裁剪；固定语料实测整图 PSNR ≥ v2，不保证任意输入/逐块）、v2（纯模式 6）、v3（模式 6+4 混合、确定性）、v4（平衡档）、v5（官方权重表校准档）。</summary>
+    /// <summary>BC7 快速编码器版本：v7（当前默认，V6 等价加速版，同机同 JIT 输出逐字节一致）、v6（性价比档：基于 v5 校准核心、模式 4 候选裁剪；固定语料实测整图 PSNR ≥ v2，不保证任意输入/逐块）、v2（纯模式 6）、v3（模式 6+4 混合、确定性）、v4（平衡档）、v5（官方权重表校准档）、v8（分段预算 MoE 稀疏专家档，需显式指定）。</summary>
     public string Encoder = "v7";
     public int ZstdLevel = 3;
     public bool WriteZstd = true;

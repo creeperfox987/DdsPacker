@@ -65,6 +65,7 @@ internal static class Bench
         string oursKey = "v6";
         int cropAlpha = 0, repeat = 1;
         string pairArg = null;
+        string compareTo = null;
         bool repeatSpecified = false;
 
         for (int ai = 0; ai < args.Length; ai++)
@@ -75,22 +76,39 @@ internal static class Bench
             else if (arg is "--stats") showStats = true;
             else if (arg is "--no-cache") noCache = true;
             else if (arg is "--compare") compare = true;
+            else if (arg is "--compare-to")
+            {
+                if (ai + 1 >= args.Length || args[ai + 1] is not ("v2" or "v3" or "v4" or "v5" or "v6" or "v7" or "v8"))
+                {
+                    Console.WriteLine("--compare-to 只能是 v2|v3|v4|v5|v6|v7|v8");
+                    return 1;
+                }
+                compareTo = args[++ai];
+            }
             else if (arg is "--spec") spec = true;
             else if (arg is "--mode7-ref") mode7Ref = true;
             else if (arg is "--pair")
             {
-                if (ai + 1 >= args.Length || (args[ai + 1] is not ("v6,v7" or "v7,v6")))
+                if (ai + 1 >= args.Length)
                 {
-                    Console.WriteLine("--pair 目前只支持 v6,v7");
+                    Console.WriteLine("--pair 需要 A,B 形式的编码器对");
                     return 1;
                 }
-                pairArg = args[++ai];
+                string pv = args[ai + 1];
+                string[] pp = pv.Split(',');
+                if (pp.Length != 2 || string.IsNullOrWhiteSpace(pp[0]) || string.IsNullOrWhiteSpace(pp[1]) || pp[0] == pp[1])
+                {
+                    Console.WriteLine("--pair 参数格式应为 A,B（两个不同编码器，如 v4,v7 或 v6,v7）");
+                    return 1;
+                }
+                pairArg = pv;
+                ai++;
             }
             else if (arg is "--ours")
             {
-                if (ai + 1 >= args.Length || args[ai + 1] is not ("v2" or "v3" or "v4" or "v5" or "v6" or "v7"))
+                if (ai + 1 >= args.Length || args[ai + 1] is not ("v2" or "v3" or "v4" or "v5" or "v6" or "v7" or "v8"))
                 {
-                    Console.WriteLine("--ours 只能是 v2|v3|v4|v5|v6|v7");
+                    Console.WriteLine("--ours 只能是 v2|v3|v4|v5|v6|v7|v8");
                     return 1;
                 }
                 oursKey = args[++ai];
@@ -185,7 +203,12 @@ internal static class Bench
         }
 
         if (pairArg != null)
-            return RunPair(image, width, height, noCache, repeatSpecified ? repeat : 8, string.Equals(pairArg, "v7,v6", StringComparison.Ordinal));
+        {
+            if (pairArg is "v6,v7" or "v7,v6")
+                return RunPair(image, width, height, noCache, repeatSpecified ? repeat : 8, string.Equals(pairArg, "v7,v6", StringComparison.Ordinal));
+            var kv = pairArg.Split(',');
+            return RunPairGeneric(image, width, height, kv[0], kv[1], noCache, repeatSpecified ? repeat : 8);
+        }
 
         Console.WriteLine($"图像: {Path.GetFileName(input)}  {width}x{height}  RGBA");
         Console.WriteLine(new string('-', 96));
@@ -259,8 +282,10 @@ internal static class Bench
                 },
                 (sec) => Bc7V6Encoder.FormatStats(sec)),
         };
-        // v7 只在显式 --ours v7 时加入，默认 bench 矩阵仍为 v1~v6（保持历史可比性与默认耗时）。
-        if (oursKey == "v7")
+        // v7/v8 只在显式请求时加入，默认 bench 矩阵仍为 v1~v6（保持历史可比性与默认耗时）。
+        bool needV7 = oursKey is "v7" or "v8" || compareTo == "v7";
+        bool needV8 = oursKey == "v8" || compareTo == "v8";
+        if (needV7)
         {
             encoders.Add(("v7", "v7 等价加速档",
                 () => Bc7V7Encoder.Encode(image.Pixels, width, height),
@@ -278,6 +303,25 @@ internal static class Bench
                     Bc7V7Encoder.BlockCacheEnabled = true;
                 },
                 (sec) => Bc7V7Encoder.FormatStats(sec)));
+        }
+        if (needV8)
+        {
+            encoders.Add(("v8", "v8 MoE专家档",
+                () => Bc7V8Encoder.Encode(image.Pixels, width, height),
+                () =>
+                {
+                    Bc7V8Encoder.ResetStats();
+                    Bc7V8Encoder.ClearBlockCache();
+                    Bc7V8Encoder.BlockCacheEnabled = !noCache;
+                    Bc7V8Encoder.ForceSerial = false;
+                    Bc7V8Encoder.TrackStats = trackStats;
+                },
+                () =>
+                {
+                    Bc7V8Encoder.TrackStats = false;
+                    Bc7V8Encoder.BlockCacheEnabled = true;
+                },
+                (sec) => Bc7V8Encoder.FormatStats(sec)));
         }
         if (withBest)
         {
@@ -334,6 +378,13 @@ internal static class Bench
                               $"{$"{r.CompWhite:F2}/{r.CompBlack:F2}",-16}{r.CompMax,10}" +
                               $"{r.EdgeBlockError,12:F2}{r.BlockP95,8:F2}" +
                               (spec ? $"{r.SpecPsnrRgba,11:F2}dB" : ""));
+        }
+        foreach (var r in results)
+        {
+            string psR = r.PsnrRgba.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+            string edR = r.EdgeBlockError.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+            Console.WriteLine($"psnr_exact={r.Key}:{psR}");
+            Console.WriteLine($"edge_exact={r.Key}:{edR}");
         }
         if (spec)
         {
@@ -414,18 +465,35 @@ internal static class Bench
         if (oursResult == null) { Console.WriteLine($"--ours {oursKey} 没有可用结果"); return 1; }
         if (compare)
         {
-            var orderedKeys = new[] { "v1", "v2", "v3", "v4", "v5", "v6", "v7" };
+            var orderedKeys = new[] { "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8" };
             int oi = Array.IndexOf(orderedKeys, oursKey);
             if (oi <= 0) { Console.WriteLine("--compare 需要所选编码器有前一代基线（v2 及以上）"); return 1; }
             var older = results.FirstOrDefault(r => r.Key == orderedKeys[oi - 1]);
             if (older == null) { Console.WriteLine($"--compare 缺少基线 {orderedKeys[oi - 1]}"); return 1; }
             PrintBlockCompare(older, oursResult);
         }
+        if (compareTo != null)
+        {
+            var baseRes = results.FirstOrDefault(r => r.Key == compareTo);
+            if (baseRes == null) { Console.WriteLine($"--compare-to 缺少基线 {compareTo} 结果"); return 1; }
+            foreach (var r in results)
+            {
+                int sCnt = 0;
+                int nn = Math.Min(r.BlockSq.Length, baseRes.BlockSq.Length);
+                for (int bi = 0; bi < nn; bi++)
+                {
+                    double sa = baseRes.BlockSq[bi], sb = r.BlockSq[bi];
+                    if (sb - sa > Math.Max(2.0, 0.005 * sa)) sCnt++;
+                }
+                Console.WriteLine($"significant_worse_vs_{compareTo}={r.Key}:{sCnt}");
+            }
+            PrintBlockCompare(baseRes, oursResult);
+        }
 
         if (showStats)
         {
             Console.WriteLine();
-            foreach (var key in new[] { "v3", "v4", "v5", "v6", "v7" })
+            foreach (var key in new[] { "v3", "v4", "v5", "v6", "v7", "v8" })
             {
                 var rr = results.FirstOrDefault(r => r.Key == key);
                 if (rr?.StatsText == null) continue;
@@ -444,6 +512,133 @@ internal static class Bench
     }
 
     // v6/v7 配对 bench：同进程、预热、逐 pass 反序（ABBA）交替，逐 pass 原始时间；逐 pass 比值取中位为主。
+    /// <summary>
+    /// 通用配对计时（非 v6,v7 组合）：A,B 按传入顺序作为基准 A 与候选 B，ratio = tB/tA。
+    /// 每次计时前清各自缓存、TrackStats=false；字节差异只作信息输出，跑完正常返回退出码 0。
+    /// 已支持 v4/v6/v7/v8 组合（v6,v7 与 v7,v6 走旧 RunPair 路径以保持原语义）。
+    /// </summary>
+    private static int RunPairGeneric(RgbaImage image, int width, int height, string aKey, string bKey, bool noCache, int passes)
+    {
+        if (passes < 1) { Console.WriteLine("--pair 需要 --repeat 为正整数"); return 1; }
+
+        Action<string, bool> prepCommon = (key, cacheOn) =>
+        {
+            switch (key)
+            {
+                case "v4":
+                    Bc7V4Encoder.TrackStats = false;
+                    Bc7V4Encoder.BlockCacheEnabled = cacheOn;
+                    Bc7V4Encoder.ClearBlockCache();
+                    break;
+                case "v6":
+                    Bc7V6Encoder.TrackStats = false;
+                    Bc7V6Encoder.BlockCacheEnabled = cacheOn;
+                    Bc7V6Encoder.ForceSerial = false;
+                    Bc7V6Encoder.ClearBlockCache();
+                    break;
+                case "v7":
+                    Bc7V7Encoder.TrackStats = false;
+                    Bc7V7Encoder.BlockCacheEnabled = cacheOn;
+                    Bc7V7Encoder.ForceSerial = false;
+                    Bc7V7Encoder.ClearBlockCache();
+                    break;
+                case "v8":
+                    Bc7V8Encoder.TrackStats = false;
+                    Bc7V8Encoder.BlockCacheEnabled = cacheOn;
+                    Bc7V8Encoder.ForceSerial = false;
+                    Bc7V8Encoder.ClearBlockCache();
+                    break;
+                default:
+                    throw new ArgumentException($"--pair 当前不支持编码器 {key}（支持 v4|v6|v7|v8）");
+            }
+        };
+
+        // 参数预校验，避免计时中途抛异常
+        prepCommon(aKey, !noCache);
+        prepCommon(bKey, !noCache);
+
+        Func<string, byte[]> encodeOne = key => key switch
+        {
+            "v4" => Bc7V4Encoder.Encode(image.Pixels, width, height),
+            "v6" => Bc7V6Encoder.Encode(image.Pixels, width, height),
+            "v7" => Bc7V7Encoder.Encode(image.Pixels, width, height),
+            "v8" => Bc7V8Encoder.Encode(image.Pixels, width, height),
+            _ => throw new ArgumentException($"未知配对编码器 {key}"),
+        };
+
+        try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; } catch { }
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        string orderText = aKey + "," + bKey;
+
+        static double Median(List<double> vals)
+        {
+            var s = vals.OrderBy(x => x).ToList();
+            int n = s.Count;
+            return (n & 1) == 1 ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2.0;
+        }
+
+        (double ms, double cpuMs, byte[] output) Timed(string key)
+        {
+            prepCommon(key, !noCache);
+            var proc = Process.GetCurrentProcess();
+            double c0 = proc.TotalProcessorTime.TotalMilliseconds;
+            var sw = Stopwatch.StartNew();
+            byte[] output = encodeOne(key);
+            sw.Stop();
+            double c1 = proc.TotalProcessorTime.TotalMilliseconds;
+            return (sw.Elapsed.TotalMilliseconds, c1 - c0, output);
+        }
+
+        // 2 个预热 pass：依次 AB、BA
+        Timed(aKey); Timed(bKey);
+        Timed(bKey); Timed(aKey);
+
+        Console.WriteLine($"配对计时(generic): {width}x{height} pair={orderText} 预热=2 pass 记录={passes} pass 交替=AB,BA... cache={(noCache ? "off" : "on")} Priority={Process.GetCurrentProcess().PriorityClass}");
+
+        var tA = new List<double>(); var tB = new List<double>();
+        var ratios = new List<double>(); var cpuRatios = new List<double>();
+        var cA = new List<double>(); var cB = new List<double>();
+        int diffBytesTotal = 0;
+        for (int pass = 0; pass < passes; pass++)
+        {
+            bool aFirst = (pass % 2 == 0);
+            double aT, bT, aC, bC;
+            byte[] oA, oB;
+            if (aFirst)
+            {
+                var rA = Timed(aKey); var rB = Timed(bKey);
+                aT = rA.ms; aC = rA.cpuMs; oA = rA.output;
+                bT = rB.ms; bC = rB.cpuMs; oB = rB.output;
+            }
+            else
+            {
+                var rB = Timed(bKey); var rA = Timed(aKey);
+                bT = rB.ms; bC = rB.cpuMs; oB = rB.output;
+                aT = rA.ms; aC = rA.cpuMs; oA = rA.output;
+            }
+            tA.Add(aT); tB.Add(bT);
+            ratios.Add(bT / Math.Max(aT, 1e-12));
+            cA.Add(aC); cB.Add(bC);
+            cpuRatios.Add(bC / Math.Max(aC, 1e-12));
+            bool same = oA.Length == oB.Length && oA.AsSpan().SequenceEqual(oB);
+            int dif = 0;
+            if (!same)
+            {
+                int len = Math.Min(oA.Length, oB.Length);
+                for (int i = 0; i < len; i++) if (oA[i] != oB[i]) dif++;
+                dif += Math.Abs(oA.Length - oB.Length);
+                diffBytesTotal += dif;
+            }
+            Console.WriteLine($"pass={pass + 1} order={(aFirst ? orderText : bKey + "," + aKey)} t_{aKey}_ms={aT:F3} t_{bKey}_ms={bT:F3} ratio={(bT / Math.Max(aT, 1e-12)):F4} cpu_{aKey}_ms={aC:F3} cpu_{bKey}_ms={bC:F3} cpu_ratio={(bC / Math.Max(aC, 1e-12)):F4} equal={(same ? "True" : "False")} diff_bytes={dif}");
+        }
+
+        double medRatio = Median(ratios), medCpuRatio = Median(cpuRatios);
+        double ratioOfMedians = Median(tB) / Math.Max(Median(tA), 1e-12);
+        Console.WriteLine($"pair_summary pair={orderText} passes={passes} median_ratio={medRatio.ToString("F4", inv)} median_cpu_ratio={medCpuRatio.ToString("F4", inv)} median_{aKey}_ms={Median(tA).ToString("F3", inv)} median_{bKey}_ms={Median(tB).ToString("F3", inv)} min_{aKey}_ms={tA.Min().ToString("F3", inv)} min_{bKey}_ms={tB.Min().ToString("F3", inv)} median_cpu_{aKey}_ms={Median(cA).ToString("F3", inv)} median_cpu_{bKey}_ms={Median(cB).ToString("F3", inv)} median_ratio_of_medians={ratioOfMedians.ToString("F4", inv)} equal={(diffBytesTotal == 0 ? "True" : "False")} diff_bytes_last_sum={diffBytesTotal}");
+        Console.WriteLine($"pair_summary_exact pair={orderText} median_ratio={medRatio.ToString("R", inv)} median_cpu_ratio={medCpuRatio.ToString("R", inv)} median_{aKey}_ms={Median(tA).ToString("R", inv)} median_{bKey}_ms={Median(tB).ToString("R", inv)}");
+        return 0;
+    }
+
     private static int RunPair(RgbaImage image, int width, int height, bool noCache, int passes, bool reverseStart)
     {
         if (passes < 1) { Console.WriteLine("--pair 需要 --repeat 为正整数"); return 1; }

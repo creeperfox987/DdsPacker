@@ -15,6 +15,7 @@ namespace DdsPacker;
 /// --encoder v5 切到第五代编码器（官方权重表拟合 + 候选质量档，默认不启用任何游戏侧变化）；
 /// --encoder v6 切到第六代性价比档编码器（基于 v5 校准核心，模式 4 候选裁剪；固定语料实测整图 PSNR ≥ v2，不保证任意输入/逐块）；
 /// --encoder v7 第七代等价加速档（当前默认；与 v6 同机同 JIT 输出逐字节一致）；
+/// --encoder v8 第八代分段预算 MoE 稀疏专家路由档（重残差 frob 判别 + 模式 4 专家池，默认不启用）；
 /// 只有 --quality best 才用 BCnEncoder 的高质量 BC7（很慢，几分钟一张图）。
 /// </summary>
 internal sealed class BlockEncoder
@@ -25,6 +26,7 @@ internal sealed class BlockEncoder
     private readonly bool _useV5;
     private readonly bool _useV6;
     private readonly bool _useV7;
+    private readonly bool _useV8;
     private readonly BcEncoder _encoder;
     public bool IsBc7 { get; }
 
@@ -37,6 +39,7 @@ internal sealed class BlockEncoder
         _useV5 = _useFastBc7 && encoder is "v5";
         _useV6 = _useFastBc7 && encoder is "v6";
         _useV7 = _useFastBc7 && encoder is "v7";
+        _useV8 = _useFastBc7 && encoder is "v8";
         if (_useFastBc7) return;
 
         _encoder = new BcEncoder();
@@ -51,6 +54,8 @@ internal sealed class BlockEncoder
         if (rgba.Length != expected)
             throw new ArgumentException($"像素数据长度 {rgba.Length} != {width}x{height}x4={expected}");
 
+        if (_useV8)
+            return Bc7V8Encoder.Encode(rgba, width, height);
         if (_useV7)
             return Bc7V7Encoder.Encode(rgba, width, height);
         if (_useV6)
