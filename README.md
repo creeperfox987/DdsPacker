@@ -55,7 +55,7 @@ Windows 下也可用 `DdsPacker.cmd`。完整命令行说明见 `DdsPacker --hel
 DdsPacker.csproj       项目文件（NuGet 依赖）
 corpus/                固定评测语料（6 张 512² PNG + manifest + 生成脚本）
 tools/make_png_golden.py   重新生成 PngGoldenFixtures.cs 的脚本（需 Pillow）
-docs/                  迭代报告（V1→V8）、流程规范
+docs/                  迭代报告（V1→V8）、流程规范（v2）、已核验事实清单（v1.1）
 ```
 
 ## 文档
@@ -65,6 +65,8 @@ docs/                  迭代报告（V1→V8）、流程规范
 - PNG 解码优化：`docs/DdsPacker-PNG解码优化-2026-12-18.md`。
 - zstd 档位选择：`docs/DdsPacker-zstd档位测试-2026-12-18.md`。
 - V8（分段预算 MoE 稀疏专家档）：`docs/DdsPacker-编码器V8迭代报告.md`。
+- 迭代流程规范 v2（L0/L1/L2 分级、独立审查与门槛纪律）：`docs/迭代流程规范.md`。
+- 已核验事实清单 v1.1（稳定事实、适用范围与已否决方向）：`docs/已核验事实清单.md`。
 
 ## 已知限制
 
